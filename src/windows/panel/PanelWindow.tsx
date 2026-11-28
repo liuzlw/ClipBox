@@ -74,7 +74,7 @@ export function PanelWindow() {
         ? current
         : visible[0].id,
     );
-  }, [visible]);
+  }, [visible, selectedId]);
 
   useEffect(() => {
     const unlisten = listen("panel://shown", () => {
@@ -185,14 +185,22 @@ export function PanelWindow() {
 
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        const current = selectedIndex >= 0 ? selectedIndex : 0;
-        const next = moveIndex(current, visible.length, 1);
-        setSelectedId(visible[next]?.id ?? null);
+        if (visible.length === 0) return;
+        if (selectedIndex < 0) {
+          setSelectedId(visible[0].id);
+        } else {
+          const next = moveIndex(selectedIndex, visible.length, 1);
+          setSelectedId(visible[next]?.id ?? null);
+        }
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
-        const current = selectedIndex >= 0 ? selectedIndex : 0;
-        const next = moveIndex(current, visible.length, -1);
-        setSelectedId(visible[next]?.id ?? null);
+        if (visible.length === 0) return;
+        if (selectedIndex < 0) {
+          setSelectedId(visible[visible.length - 1].id);
+        } else {
+          const next = moveIndex(selectedIndex, visible.length, -1);
+          setSelectedId(visible[next]?.id ?? null);
+        }
       } else if (event.key === "Enter") {
         event.preventDefault();
         if (event.ctrlKey || event.metaKey) {
