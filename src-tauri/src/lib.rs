@@ -1,6 +1,7 @@
 pub mod clip;
 pub mod db;
 pub mod logging;
+pub mod paste;
 pub mod settings;
 pub mod state;
 pub mod storage;
