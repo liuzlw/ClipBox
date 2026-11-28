@@ -1,8 +1,8 @@
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
-use crate::{logging, window_mgr};
+use crate::logging;
 
 pub fn register_initial(app: &AppHandle, accelerator: &str) -> Result<(), String> {
     app.global_shortcut()
@@ -33,6 +33,9 @@ pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 pub fn report_conflict(app: &AppHandle, accelerator: &str) {
+    if let Some(state) = app.try_state::<crate::state::AppState>() {
+        state.set_hotkey_conflict(Some(accelerator.to_string()));
+    }
     logging::line(&format!("hotkey conflict: {accelerator}"));
     let _ = app.emit(
         "hotkey://conflict",
@@ -42,5 +45,4 @@ pub fn report_conflict(app: &AppHandle, accelerator: &str) {
         app,
         &format!("热键 {accelerator} 被其他程序占用，请在设置中更换"),
     );
-    let _ = window_mgr::show_main(app);
 }

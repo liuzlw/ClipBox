@@ -173,24 +173,31 @@ pub fn run_cleanup(app: &AppHandle, settings: &Settings) {
         let mut runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         runtime.last_cleanup = Instant::now();
     }
-    let deleted = {
+    // Remove the returned files while still holding the DB lock: a concurrent
+    // watcher insert of the same hash must not have its freshly written files
+    // unlinked by this cleanup pass.
+    let removed = {
         let Ok(connection) = state.db.lock() else {
             emit_storage_error(app, "清理失败: 数据库不可用");
             return;
         };
-        db::cleanup::cleanup(&connection, now_ms(), settings.max_items, settings.max_days)
-    };
-    match deleted {
-        Err(error) => emit_storage_error(app, &format!("清理失败: {error}")),
-        Ok(files) => {
-            let removed = !files.is_empty();
-            for file in files {
-                storage::remove(&state.data_dir, file.image_path.as_deref());
-                storage::remove(&state.data_dir, file.thumb_path.as_deref());
+        match db::cleanup::cleanup(&connection, now_ms(), settings.max_items, settings.max_days) {
+            Ok(files) => {
+                let removed = !files.is_empty();
+                for file in files {
+                    storage::remove(&state.data_dir, file.image_path.as_deref());
+                    storage::remove(&state.data_dir, file.thumb_path.as_deref());
+                }
+                removed
             }
-            if removed {
-                let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
+            Err(error) => {
+                drop(connection);
+                emit_storage_error(app, &format!("清理失败: {error}"));
+                return;
             }
         }
+    };
+    if removed {
+        let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
     }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::clip::watcher;
 use crate::db::{
@@ -49,6 +49,7 @@ pub struct SettingsView {
     #[serde(flatten)]
     pub settings: Settings,
     pub paused: bool,
+    pub hotkey_conflict: Option<String>,
 }
 
 fn settings_view(state: &AppState) -> SettingsView {
@@ -59,6 +60,7 @@ fn settings_view(state: &AppState) -> SettingsView {
             .map(|s| s.clone())
             .unwrap_or_else(|e| e.into_inner().clone()),
         paused: state.is_paused(),
+        hotkey_conflict: state.hotkey_conflict(),
     }
 }
 
@@ -125,16 +127,23 @@ pub fn toggle_pin(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result
 
 #[tauri::command]
 pub fn delete_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let files = {
+    // Unlink the files while the DB lock is held so a concurrent watcher
+    // insert with the same hash cannot have its files removed underneath it.
+    let removed = {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
-        db::repo::delete(&connection, id).map_err(|e| e.to_string())?
+        match db::repo::delete(&connection, id).map_err(|e| e.to_string())? {
+            Some(files) => {
+                storage::remove(&state.data_dir, files.image_path.as_deref());
+                storage::remove(&state.data_dir, files.thumb_path.as_deref());
+                true
+            }
+            None => false,
+        }
     };
-    if let Some(files) = files {
-        storage::remove(&state.data_dir, files.image_path.as_deref());
-        storage::remove(&state.data_dir, files.thumb_path.as_deref());
+    if removed {
         let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
     }
     Ok(())
@@ -142,16 +151,16 @@ pub fn delete_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> Resul
 
 #[tauri::command]
 pub fn clear_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let files = {
+    {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
-        db::repo::clear(&connection).map_err(|e| e.to_string())?
-    };
-    for files in files {
-        storage::remove(&state.data_dir, files.image_path.as_deref());
-        storage::remove(&state.data_dir, files.thumb_path.as_deref());
+        let files = db::repo::clear(&connection).map_err(|e| e.to_string())?;
+        for files in files {
+            storage::remove(&state.data_dir, files.image_path.as_deref());
+            storage::remove(&state.data_dir, files.thumb_path.as_deref());
+        }
     }
     let _ = app.emit("items://changed", serde_json::json!({ "reason": "clear" }));
     Ok(())
@@ -169,8 +178,13 @@ pub fn copy_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
             .ok_or_else(|| "条目不存在".to_string())?
     };
     let prepared = paste::prepare(&state.data_dir, &detail)?;
-    state.remember_own_write(prepared.hash.clone());
-    paste::write(prepared)
+    let hash = prepared.hash.clone();
+    state.remember_own_write(hash.clone());
+    if let Err(error) = paste::write(prepared) {
+        state.forget_own_write(&hash);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -189,8 +203,12 @@ pub fn paste_item(
             .ok_or_else(|| "条目不存在".to_string())?
     };
     let prepared = paste::prepare(&state.data_dir, &detail)?;
-    state.remember_own_write(prepared.hash.clone());
-    paste::write(prepared)?;
+    let hash = prepared.hash.clone();
+    state.remember_own_write(hash.clone());
+    if let Err(error) = paste::write(prepared) {
+        state.forget_own_write(&hash);
+        return Err(error);
+    }
 
     let previous = state.prev_hwnd();
     window_mgr::hide_panel(&app);
@@ -202,18 +220,24 @@ pub fn paste_item(
         });
     }
 
-    if previous != 0 {
-        let restored = paste::restore_foreground(previous);
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        if !restored || paste::current_foreground() != previous {
-            crate::notify::send(&app, "焦点窗口已变化，内容已复制到剪贴板");
-            return Ok(PasteResult {
-                pasted: false,
-                reason: Some("焦点窗口已变化，请手动按 Ctrl+V".into()),
-            });
-        }
-    } else {
-        std::thread::sleep(std::time::Duration::from_millis(120));
+    // Never inject Ctrl+V without a verified target: if no foreground window
+    // was captured, keystrokes could land in an arbitrary application.
+    if previous == 0 {
+        crate::notify::send(&app, "无法确认目标窗口，内容已复制到剪贴板");
+        return Ok(PasteResult {
+            pasted: false,
+            reason: Some("无法确认目标窗口，请手动按 Ctrl+V".into()),
+        });
+    }
+
+    let restored = paste::restore_foreground(previous);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    if !restored || paste::current_foreground() != previous {
+        crate::notify::send(&app, "焦点窗口已变化，内容已复制到剪贴板");
+        return Ok(PasteResult {
+            pasted: false,
+            reason: Some("焦点窗口已变化，请手动按 Ctrl+V".into()),
+        });
     }
 
     if paste::send_paste() {
@@ -241,6 +265,11 @@ pub fn update_settings(
     state: State<'_, AppState>,
     patch: Value,
 ) -> Result<SettingsView, String> {
+    let _guard = state
+        .settings_update
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     let before = state
         .settings
         .lock()
@@ -249,17 +278,39 @@ pub fn update_settings(
     let mut next = before.clone();
     next.apply_patch(patch)?;
 
+    // Persist first so a runtime-only change can never diverge from disk.
+    next.save(&state.data_dir)?;
+
     if before.hotkey != next.hotkey {
-        hotkey::apply(&app, &before.hotkey, &next.hotkey)
-            .map_err(|e| format!("热键不可用：{e}"))?;
+        if let Err(error) = hotkey::apply(&app, &before.hotkey, &next.hotkey) {
+            if let Err(save_error) = before.save(&state.data_dir) {
+                crate::logging::line(&format!("settings rollback save failed: {save_error}"));
+            }
+            state.set_hotkey_conflict(Some(next.hotkey.clone()));
+            let _ = app.emit(
+                "hotkey://conflict",
+                serde_json::json!({ "accelerator": next.hotkey }),
+            );
+            crate::notify::send(
+                &app,
+                &format!("热键 {} 被其他程序占用，请在设置中更换", next.hotkey),
+            );
+            return Err(format!("热键不可用：{error}"));
+        }
+        state.set_hotkey_conflict(None);
     }
+
     if before.autostart != next.autostart {
         if let Err(error) = hotkey::apply_autostart(&app, next.autostart) {
+            next.autostart = before.autostart;
+            if let Err(save_error) = next.save(&state.data_dir) {
+                crate::logging::line(&format!("settings correction save failed: {save_error}"));
+            }
             crate::logging::line(&format!("autostart update failed: {error}"));
             crate::notify::send(&app, &format!("开机自启设置失败: {error}"));
         }
     }
-    next.save(&state.data_dir)?;
+
     *state
         .settings
         .lock()
@@ -272,6 +323,7 @@ pub fn update_settings(
     let view = SettingsView {
         settings: next,
         paused: state.is_paused(),
+        hotkey_conflict: state.hotkey_conflict(),
     };
     let _ = app.emit("settings://changed", &view);
     Ok(view)
@@ -326,27 +378,107 @@ pub fn open_logs_dir(state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.data_dir.join("logs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    if let Err(error) = std::process::Command::new("explorer").arg(&dir).spawn() {
+        crate::logging::line(&format!("open logs dir failed: {error}"));
+    }
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(&dir).spawn();
+    if let Err(error) = std::process::Command::new("open").arg(&dir).spawn() {
+        crate::logging::line(&format!("open logs dir failed: {error}"));
+    }
     Ok(())
 }
 
 #[tauri::command]
 pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    {
-        let connection = state
-            .db
-            .lock()
-            .map_err(|_| "db lock poisoned".to_string())?;
-        let files = db::repo::clear(&connection).map_err(|e| e.to_string())?;
-        for files in files {
-            storage::remove(&state.data_dir, files.image_path.as_deref());
-            storage::remove(&state.data_dir, files.thumb_path.as_deref());
-        }
-    }
-    let _ = std::fs::remove_dir_all(state.data_dir.join("images"));
-    let _ = std::fs::remove_dir_all(state.data_dir.join("thumbs"));
-    let _ = std::fs::remove_file(state.data_dir.join("config.json"));
+    // Deleting rows leaves data in SQLite pages/WAL and backup files, so mark
+    // the directory for a full purge and restart; setup wipes it before the
+    // DB is reopened.
+    tray::apply_pause(&app, true);
+    std::fs::write(state.data_dir.join("purge.flag"), b"purge")
+        .map_err(|error| format!("无法写入清除标记: {error}"))?;
     app.restart();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    #[test]
+    fn settings_view_is_flat_camel_case_with_conflict() {
+        let defaults = Settings::default();
+        let view = SettingsView {
+            settings: defaults.clone(),
+            paused: true,
+            hotkey_conflict: Some("Ctrl+Shift+V".into()),
+        };
+        let value = serde_json::to_value(&view).unwrap();
+        assert!(value.get("settings").is_none());
+        assert_eq!(value["paused"], json!(true));
+        assert_eq!(value["hotkeyConflict"], json!("Ctrl+Shift+V"));
+        assert_eq!(value["autoPaste"], json!(defaults.auto_paste));
+        assert_eq!(value["maxItems"], json!(defaults.max_items));
+        assert_eq!(value["maxDays"], json!(defaults.max_days));
+    }
+
+    #[test]
+    fn settings_view_serializes_null_conflict() {
+        let view = SettingsView {
+            settings: Settings::default(),
+            paused: false,
+            hotkey_conflict: None,
+        };
+        let value = serde_json::to_value(&view).unwrap();
+        assert_eq!(value["hotkeyConflict"], Value::Null);
+        assert_eq!(value["paused"], json!(false));
+    }
+
+    #[test]
+    fn list_params_default_to_full_page() {
+        let params: ListParams = serde_json::from_value(json!({})).unwrap();
+        assert!(params.query.is_none());
+        assert!(params.kind.is_none());
+        assert!(params.source.is_none());
+        assert!(!params.pinned_only);
+        assert_eq!(params.offset, 0);
+        assert_eq!(params.limit, 100);
+    }
+
+    #[test]
+    fn list_params_read_camel_case_fields() {
+        let params: ListParams = serde_json::from_value(json!({
+            "query": "abc",
+            "kind": "text",
+            "source": "code",
+            "pinnedOnly": true,
+            "offset": 20,
+            "limit": 50
+        }))
+        .unwrap();
+        assert_eq!(params.query.as_deref(), Some("abc"));
+        assert_eq!(params.kind.as_deref(), Some("text"));
+        assert_eq!(params.source.as_deref(), Some("code"));
+        assert!(params.pinned_only);
+        assert_eq!(params.offset, 20);
+        assert_eq!(params.limit, 50);
+    }
+
+    #[test]
+    fn paste_params_read_camel_case() {
+        let params: PasteParams =
+            serde_json::from_value(json!({ "id": 7, "autoPaste": true })).unwrap();
+        assert_eq!(params.id, 7);
+        assert!(params.auto_paste);
+        assert!(serde_json::from_value::<PasteParams>(json!({ "id": 7 })).is_err());
+    }
+
+    #[test]
+    fn absolute_joins_relative_paths_only() {
+        assert_eq!(absolute(Path::new("/data"), None), None);
+        assert_eq!(
+            absolute(Path::new("/data"), Some("images/a.png".into())),
+            Some("/data/images/a.png".to_string())
+        );
+    }
 }

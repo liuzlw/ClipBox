@@ -11,10 +11,41 @@ pub mod storage;
 pub mod tray;
 pub mod window_mgr;
 
+use std::path::Path;
+
 use tauri::Manager;
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::state::AppState;
+
+/// Best-effort removal of every clipboard artifact in the data directory,
+/// used on restart after the user requests a full data purge. Deleting rows is
+/// not enough because SQLite pages, WAL/SHM files and corruption backups can
+/// retain clipboard history on disk.
+fn purge_data_dir(data_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        let should_purge = if is_dir {
+            matches!(name.as_ref(), "images" | "thumbs" | "logs")
+        } else {
+            name.starts_with("clipboard.db")
+                || matches!(name.as_ref(), "config.json" | "purge.flag")
+        };
+        if should_purge {
+            let path = entry.path();
+            let _ = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+        }
+    }
+}
 
 pub fn now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,6 +60,37 @@ mod time_tests {
     #[test]
     fn now_is_positive() {
         assert!(super::now_ms() > 0);
+    }
+}
+
+#[cfg(test)]
+mod purge_tests {
+    use super::*;
+
+    #[test]
+    fn purge_removes_clipboard_data_and_keeps_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("clipboard.db"), b"db").unwrap();
+        std::fs::write(root.join("clipboard.db.bak"), b"bak").unwrap();
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::write(root.join("images/x.png"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("thumbs")).unwrap();
+        std::fs::write(root.join("thumbs/x.png"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/app.log"), b"log").unwrap();
+        std::fs::write(root.join("config.json"), b"{}").unwrap();
+        std::fs::write(root.join("purge.flag"), b"purge").unwrap();
+        std::fs::write(root.join("keep.txt"), b"keep").unwrap();
+
+        purge_data_dir(root);
+
+        let names: Vec<_> = std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["keep.txt".to_string()]);
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"keep");
     }
 }
 
@@ -61,6 +123,9 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|error| format!("无法定位数据目录: {error}"))?;
             std::fs::create_dir_all(&data_dir)?;
+            if data_dir.join("purge.flag").exists() {
+                purge_data_dir(&data_dir);
+            }
             logging::init(&data_dir);
 
             let (connection, recovered) = db::open_with_recovery(&data_dir.join("clipboard.db"))
@@ -76,6 +141,15 @@ pub fn run() {
                 data_dir.clone(),
                 settings.clone(),
             ));
+
+            if settings.autostart {
+                if let Err(error) = hotkey::apply_autostart(&handle, true) {
+                    logging::line(&format!("autostart reconcile failed: {error}"));
+                    notify::send(&handle, &format!("开机自启设置失败: {error}"));
+                }
+            } else if let Err(error) = hotkey::apply_autostart(&handle, false) {
+                logging::line(&format!("autostart reconcile failed: {error}"));
+            }
 
             window_mgr::register_panel_events(&handle);
             window_mgr::register_main_events(&handle);

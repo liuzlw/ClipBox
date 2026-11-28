@@ -13,6 +13,7 @@ pub struct AppState {
     pub db: Mutex<Connection>,
     pub data_dir: PathBuf,
     pub settings: Mutex<Settings>,
+    pub settings_update: Mutex<()>,
     pub runtime: Mutex<RuntimeState>,
 }
 
@@ -22,6 +23,7 @@ pub struct RuntimeState {
     pub last_cleanup: Instant,
     pub prev_hwnd: isize,
     pub panel_shown_at: Option<Instant>,
+    pub hotkey_conflict: Option<String>,
 }
 
 impl AppState {
@@ -30,6 +32,7 @@ impl AppState {
             db: Mutex::new(connection),
             data_dir,
             settings: Mutex::new(settings),
+            settings_update: Mutex::new(()),
             runtime: Mutex::new(RuntimeState {
                 paused: false,
                 ignore: VecDeque::new(),
@@ -38,6 +41,7 @@ impl AppState {
                     .unwrap_or_else(Instant::now),
                 prev_hwnd: 0,
                 panel_shown_at: None,
+                hotkey_conflict: None,
             }),
         }
     }
@@ -62,6 +66,28 @@ impl AppState {
         while runtime.ignore.len() > 8 {
             runtime.ignore.pop_front();
         }
+    }
+
+    pub fn forget_own_write(&self, hash: &str) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = runtime.ignore.iter().position(|(item, _)| item == hash) {
+            runtime.ignore.remove(index);
+        }
+    }
+
+    pub fn set_hotkey_conflict(&self, accelerator: Option<String>) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hotkey_conflict = accelerator;
+    }
+
+    pub fn hotkey_conflict(&self) -> Option<String> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hotkey_conflict
+            .clone()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -154,6 +180,26 @@ mod tests {
         assert!(state.is_paused());
         state.set_prev_hwnd(42);
         assert_eq!(state.prev_hwnd(), 42);
+    }
+
+    #[test]
+    fn forget_own_write_removes_only_matching_entry() {
+        let state = state();
+        state.remember_own_write("a".into());
+        state.remember_own_write("b".into());
+        state.forget_own_write("a");
+        assert!(!state.take_ignore("a"));
+        assert!(state.take_ignore("b"));
+    }
+
+    #[test]
+    fn hotkey_conflict_roundtrip_and_clear() {
+        let state = state();
+        assert_eq!(state.hotkey_conflict(), None);
+        state.set_hotkey_conflict(Some("Ctrl+Shift+V".into()));
+        assert_eq!(state.hotkey_conflict(), Some("Ctrl+Shift+V".to_string()));
+        state.set_hotkey_conflict(None);
+        assert_eq!(state.hotkey_conflict(), None);
     }
 
     #[test]
