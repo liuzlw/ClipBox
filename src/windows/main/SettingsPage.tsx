@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowLeft, FolderOpen, Trash2 } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { formatBytes } from "../../lib/format";
+import { applyTheme } from "../../lib/theme";
 import type { Settings, SettingsView, Stats } from "../../lib/types";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Toast } from "../../components/Toast";
@@ -39,15 +40,26 @@ export function SettingsPage({
   const maxImageMbHintId = useId();
   const blacklistId = useId();
   const blacklistHintId = useId();
+  const toastTimer = useRef<number | null>(null);
 
   const notify = useCallback(
     (message: string) => {
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
       setToast(message);
       onToast(message);
-      window.setTimeout(() => setToast(null), 2000);
+      toastTimer.current = window.setTimeout(() => {
+        setToast(null);
+        toastTimer.current = null;
+      }, 2000);
     },
     [onToast],
   );
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    };
+  }, []);
 
   const refreshStats = useCallback(() => {
     api
@@ -76,9 +88,13 @@ export function SettingsPage({
       notify(`热键 ${event.payload.accelerator} 被其他程序占用`);
     }).catch(() => null);
     const unItems = listen("items://changed", refreshStats).catch(() => null);
+    const unStorage = listen<{ message: string }>("storage://error", (event) =>
+      notify(event.payload.message),
+    ).catch(() => null);
     return () => {
       void unConflict.then((off) => off?.());
       void unItems.then((off) => off?.());
+      void unStorage.then((off) => off?.());
     };
   }, [load, notify, refreshStats]);
 
@@ -103,12 +119,7 @@ export function SettingsPage({
       setView(saved);
       setBlacklistText(saved.blacklist.join("\n"));
       setConflict(saved.hotkeyConflict);
-      document.documentElement.dataset.theme =
-        saved.theme === "system"
-          ? window.matchMedia("(prefers-color-scheme: dark)").matches
-            ? "dark"
-            : "light"
-          : saved.theme;
+      applyTheme(saved.theme);
       if (payload.autostart !== undefined && saved.autostart !== payload.autostart) {
         notify("开机自启设置失败，已恢复原设置");
       } else {

@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: light;
   --bg: #f6f7f9;
   --panel: #ffffff;
   --text: #111827;
@@ -12,6 +13,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #111318;
   --panel: #1a1d23;
   --text: #e5e7eb;
@@ -24,6 +26,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #111318;
     --panel: #1a1d23;
     --text: #e5e7eb;
@@ -48,3 +51,8 @@ body {
   font-family: system-ui, "Microsoft YaHei UI", "PingFang SC", sans-serif;
   overflow: hidden;
 }
+
+:root[data-theme="dark"] .bg-amber-100 { background-color: rgba(251, 191, 36, 0.15); }
+:root[data-theme="dark"] .text-amber-700 { color: #fbbf24; }
+:root[data-theme="dark"] .bg-red-50 { background-color: rgba(239, 68, 68, 0.12); }
+:root[data-theme="dark"] .border-red-200 { border-color: rgba(239, 68, 68, 0.35); }

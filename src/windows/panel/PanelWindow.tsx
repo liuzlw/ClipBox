@@ -65,6 +65,15 @@ export function PanelWindow() {
   }, [settingsError, favorites.error, recent.error, showToast]);
 
   useEffect(() => {
+    const unlisten = listen<{ message: string }>("storage://error", (event) =>
+      showToast(event.payload.message),
+    ).catch(() => null);
+    return () => {
+      void unlisten.then((off) => off?.());
+    };
+  }, [showToast]);
+
+  useEffect(() => {
     if (visible.length === 0) {
       setSelectedId(null);
       return;
@@ -234,6 +243,11 @@ export function PanelWindow() {
           placeholder="搜索剪贴板历史…"
           className="w-full bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
         />
+        {settings?.paused && (
+          <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-700">
+            已暂停
+          </span>
+        )}
         <span className="shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
           {settings?.hotkey ?? "Ctrl+Shift+V"}
         </span>
