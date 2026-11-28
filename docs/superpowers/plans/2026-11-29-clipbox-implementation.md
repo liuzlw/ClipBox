@@ -5513,3 +5513,22 @@ git commit -m "chore: add windows CI workflow and README"
 - 后端路径映射：数据库存相对路径，IPC 返回绝对路径；前端统一经 `convertFileSrc` 展示。
 
 
+
+---
+
+## 实现期间的关键修订
+
+计划中的示例代码是执行起点；实现过程中经两阶段审查做了以下修正，均已在代码与测试中落实：
+
+- **缩略图**：改用 `DynamicImage::thumbnail(256,256)`，保持宽高比（`imageops::thumbnail` 会拉伸到精确尺寸）。
+- **hash 域分隔**：文本/图片 hash 分别加 `clipbox:text\0` / `clipbox:image\0` 前缀，避免跨类型碰撞；图片 hash 包含宽高。
+- **隐私检查**：Windows `CanIncludeInClipboardHistory` 读取失败时 fail-closed；读取底层缓冲前检查 `GlobalSize`；黑名单大小写不敏感、整串匹配。
+- **数据库**：迁移包在事务内并使用 `IF NOT EXISTS`；仅在 SQLite 明确报告 corrupt/not-a-database 时备份重建，其他错误原样上报；备份名冲突时加时间戳。
+- **监听管线**：前景应用在回调入口、100ms 稳定延迟之前采集；自有写入去重改为 2 秒 TTL 队列；图片先在 DB 锁内检查 hash 是否存在，再保存/插入，插入失败只清理本次新建文件；清理在单个事务内完成，并在持锁期间删除文件；清理删除后广播 `items://changed`，失败广播 `storage://error`。
+- **粘贴**：拆分为 `prepare`（校验 + hash）→ 登记忽略 → `write`；仅在确认原窗口句柄且焦点还原成功后才注入 Ctrl+V；修饰键按下时不注入；macOS 开发环境只复制不自动粘贴。
+- **设置更新**：串行化并先保存；热键注册失败回滚磁盘、记录 `hotkeyConflict` 并广播事件；开机自启失败回滚该字段；启动时对账自启状态。
+- **清除全部数据**：写 `purge.flag` 后重启，在新进程打开数据库之前删除 `clipboard.db*`（含 WAL/SHM/.bak）、图片、缩略图、日志与配置；删除失败保留标记以便下次重试。
+- **窗口**：主窗口关闭改为隐藏到托盘；面板居中按目标显示器 DPI 归一化并做物理坐标命中测试；显示后 250ms 内忽略失焦事件，避免显示/隐藏竞态。
+- **前端**：`useSettings` 返回 `{ settings, error, reload }`；`useItems` 使用 generation/pending 防乱序与重复分页；面板选中项按 id 维护并处理 IME 组合输入、按键重复与并发动作；主窗口删除仅针对当前可见选中项；右键菜单做视口夹取；弹窗具备焦点陷阱/ARIA；深色模式补齐 hover/危险色变量。
+- **托盘**：V1 不叠加暂停图标角标，改用提示文字 + 菜单勾选（已同步设计文档）。
+- **资源协议**：asset scope 仅放行 `$APPDATA/images/**` 与 `$APPDATA/thumbs/**`。

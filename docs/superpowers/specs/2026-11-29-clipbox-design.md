@@ -97,7 +97,7 @@
 - 图标：简洁的「剪贴板 + 方框」占位图标。
 - 左键单击：显示主窗口并聚焦。
 - 右键菜单：打开面板、暂停记录（勾选态）、设置、退出。
-- 暂停时图标叠加小标记，悬浮提示「ClipBox（已暂停记录）」。
+- 暂停时托盘提示变为「ClipBox（已暂停记录）」，右键菜单中的「暂停记录」保持勾选状态（V1 不叠加图标角标）。
 
 **快捷键**
 
@@ -299,21 +299,23 @@ CREATE INDEX idx_item_source ON item(source_app);
 | 命令 | 参数 | 返回 | 说明 |
 |---|---|---|---|
 | `list_items` | `{ query?, kind?: "text"\|"image", source?, pinnedOnly?, offset, limit }` | `{ items: ItemPreview[], total }` | 列表查询；`ItemPreview` 含 `preview` |
-| `get_item` | `{ id }` | `ItemDetail` | 全文/原图路径与元数据 |
-| `toggle_pin` | `{ id }` | `{ pinned: bool }` | 收藏/取消 |
+| `get_item` | `{ id }` | `ItemDetail \| null` | 全文/原图路径与元数据；条目不存在时为 `null` |
+| `toggle_pin` | `{ id }` | `bool` | 收藏/取消，返回新状态 |
 | `delete_item` | `{ id }` | `void` | 删除并清理文件 |
 | `clear_all` | `{}` | `void` | 清空全部（保留设置） |
-| `copy_item` | `{ id }` | `{ ok: bool }` | 只写剪贴板，不关闭面板、不粘贴 |
-| `paste_item` | `{ id, autoPaste }` | `{ pasted: bool, reason?: string }` | 写剪贴板、隐藏面板、尝试自动粘贴 |
-| `get_settings` | `{}` | `Settings` | 含 `paused` |
-| `update_settings` | `{ patch }` | `Settings` | 校验后保存并应用 |
+| `copy_item` | `{ id }` | `void` | 只写剪贴板，不关闭面板、不粘贴 |
+| `paste_item` | `{ id, autoPaste }` | `{ pasted: bool, reason: string \| null }` | 写剪贴板、隐藏面板、尝试自动粘贴 |
+| `get_settings` | `{}` | `SettingsView` | 扁平设置 + `paused` + `hotkeyConflict` |
+| `update_settings` | `{ patch }` | `SettingsView` | 校验后保存并应用；热键不可用时返回错误并回滚 |
 | `get_sources` | `{}` | `{ source: string, count: number }[]` | 来源应用统计 |
 | `get_stats` | `{}` | `{ total, textCount, imageCount, pinnedCount, diskBytes }` | 设置页展示；`diskBytes` 为数据库 + 图片文件总占用 |
-| `set_paused` | `{ paused }` | `{ paused }` | 暂停/恢复记录 |
+| `set_paused` | `{ paused }` | `bool` | 暂停/恢复记录 |
 | `show_main_window` | `{}` | `void` | 托盘/设置入口使用 |
 | `hide_panel` | `{}` | `void` | 前端 Esc/失焦时调用 |
 | `clear_all_data` | `{}` | `void` | 删除数据库、图片、配置并重启应用；二次确认在前端 |
 | `open_logs_dir` | `{}` | `void` | 设置页「打开日志目录」 |
+
+`SettingsView` 是 `Settings` 的扁平字段（camelCase）加上 `paused: bool` 与 `hotkeyConflict: string | null`。后者用于把启动时热键注册失败的状态持久化给设置页展示；成功修改热键后清空。
 
 ### 6.2 事件
 
@@ -387,12 +389,14 @@ type ItemDetail = ItemPreview & {
 
 1. 前端调用 `paste_item`。
 2. 后端读取条目：文本写入剪贴板，图片以 PNG 写入剪贴板。
-3. 把该内容 hash 加入「忽略一次」集合，避免被记录流程回环捕获。
-4. 隐藏面板；若记住的原窗口仍存在，调用 `SetForegroundWindow` 还原焦点。
-5. 等待约 100ms（可配置区间 80–150ms，重试一次）。
-6. `autoPaste=true` 时用 Win32 `SendInput` 发送 `Ctrl+V`（macOS 开发环境用 `osascript`）。发送失败或检测到前台窗口仍是本应用时：
-   - 返回 `{ pasted: false, reason }`；
-   - 系统通知「内容已复制，请手动按 Ctrl+V」。
+3. 在写入剪贴板**之前**计算内容 hash 并加入「忽略一次」集合（2 秒 TTL），避免监听线程在写入与登记之间抢先记录自身写入。
+4. 写入剪贴板；隐藏面板；若记住的原窗口仍存在，调用 `SetForegroundWindow` 还原焦点。
+5. 等待约 120ms。
+6. `autoPaste=true` 且已知原窗口句柄时：校验还原是否成功且当前前台窗口仍是原窗口，随后用 Win32 `SendInput` 发送 `Ctrl+V`。以下情况一律不注入按键，返回 `{ pasted: false, reason }` 并系统通知「内容已复制，请手动按 Ctrl+V」：
+   - 无法确认原窗口（句柄为 0，例如 macOS 开发环境）；
+   - `SetForegroundWindow` 失败或前台窗口已变化；
+   - 用户仍按着修饰键（Shift/Ctrl/Alt/Win），按键被安全软件拦截（SendInput 未能插入 4 个事件）。
+   macOS 开发环境不执行自动粘贴，只完成复制。
 7. `autoPaste=false` 时只写剪贴板并关闭面板，返回 `{ pasted: true }`（视为成功）。
 
 主窗口的「双击」只调用 `copy_item`：写剪贴板并在窗口内提示「已复制」，不隐藏主窗口、不模拟按键。自动粘贴仅发生在热键面板流程。
