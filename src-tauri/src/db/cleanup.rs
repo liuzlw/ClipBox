@@ -78,7 +78,7 @@ mod tests {
         (dir, conn)
     }
 
-    fn item(hash: &str, ts: i64) -> NewItem {
+    fn item(hash: &str, _ts: i64) -> NewItem {
         NewItem {
             kind: "text".into(),
             content: Some(hash.into()),
@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_items_are_exempt_from_both_rules() {
+    fn pinned_items_are_exempt_from_item_limit() {
         let (_dir, conn) = setup();
         let pinned = repo::upsert(&conn, &item("p", 1000), 1000).unwrap();
         repo::set_pinned(&conn, pinned, true).unwrap();
@@ -120,6 +120,32 @@ mod tests {
         let page = repo::list(&conn, &ListFilter::default(), 0, 10).unwrap();
         assert_eq!(page.total, 2);
         assert!(page.items.iter().any(|i| i.pinned));
+    }
+
+    #[test]
+    fn pinned_old_items_survive_age_rule() {
+        let (_dir, conn) = setup();
+        let day = 86_400_000i64;
+        let now = 40 * day;
+        let pinned = repo::upsert(&conn, &item("p", 0), 0).unwrap();
+        repo::set_pinned(&conn, pinned, true).unwrap();
+        repo::upsert(&conn, &item("old", 0), 0).unwrap();
+        repo::upsert(&conn, &item("fresh", now), now).unwrap();
+
+        let deleted = cleanup(&conn, now, 500, 30).unwrap();
+        assert_eq!(deleted.len(), 1);
+
+        let page = repo::list(&conn, &ListFilter::default(), 0, 10).unwrap();
+        assert_eq!(page.total, 2);
+        let previews: Vec<&str> = page.items.iter().map(|i| i.preview.as_str()).collect();
+        assert!(previews.contains(&"p"));
+        assert!(previews.contains(&"fresh"));
+        assert!(!previews.contains(&"old"));
+
+        let pinned_item = repo::get(&conn, pinned)
+            .unwrap()
+            .expect("pinned item survives");
+        assert!(pinned_item.base.pinned);
     }
 
     #[test]
