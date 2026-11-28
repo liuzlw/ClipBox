@@ -447,12 +447,57 @@ mod tests {
         upsert(&conn, &b, 2000).unwrap();
         let id = upsert(&conn, &c, 3000).unwrap();
         set_pinned(&conn, id, true).unwrap();
+        upsert(&conn, &image_item("img1", Some("code.exe")), 4000).unwrap();
 
         let sources = sources(&conn).unwrap();
+        assert_eq!(sources.len(), 2);
         assert_eq!(sources[0].source, "chrome.exe");
         assert_eq!(sources[0].count, 2);
+        assert_eq!(sources[1].source, "code.exe");
+        assert_eq!(sources[1].count, 2);
 
         let (total, text_count, image_count, pinned_count) = counts(&conn).unwrap();
-        assert_eq!((total, text_count, image_count, pinned_count), (3, 3, 0, 1));
+        assert_eq!((total, text_count, image_count, pinned_count), (4, 3, 1, 1));
+    }
+
+    #[test]
+    fn delete_returns_image_paths() {
+        let (_dir, conn) = setup();
+        let mut item = image_item("h1", Some("code.exe"));
+        item.image_path = Some("images/h.png".into());
+        item.thumb_path = Some("thumbs/h.png".into());
+        let id = upsert(&conn, &item, 1000).unwrap();
+
+        let files = delete(&conn, id).unwrap().unwrap();
+        assert_eq!(files.image_path.as_deref(), Some("images/h.png"));
+        assert_eq!(files.thumb_path.as_deref(), Some("thumbs/h.png"));
+        assert!(get(&conn, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_returns_image_paths() {
+        let (_dir, conn) = setup();
+        upsert(&conn, &text_item("h1", "a"), 1000).unwrap();
+        let mut item = image_item("h2", Some("code.exe"));
+        item.image_path = Some("images/h.png".into());
+        item.thumb_path = Some("thumbs/h.png".into());
+        upsert(&conn, &item, 2000).unwrap();
+
+        let files = clear(&conn).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| {
+            f.image_path.as_deref() == Some("images/h.png")
+                && f.thumb_path.as_deref() == Some("thumbs/h.png")
+        }));
+        let page = list(&conn, &ListFilter::default(), 0, 10).unwrap();
+        assert_eq!(page.total, 0);
+    }
+
+    #[test]
+    fn empty_table_counts_and_clear() {
+        let (_dir, conn) = setup();
+        assert!(clear(&conn).unwrap().is_empty());
+        assert_eq!(counts(&conn).unwrap(), (0, 0, 0, 0));
+        assert!(sources(&conn).unwrap().is_empty());
     }
 }
