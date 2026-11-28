@@ -1694,7 +1694,9 @@ mod tests {
         assert!(dir.path().join(&thumb_rel).exists());
 
         let thumb = image::open(dir.path().join(&thumb_rel)).unwrap();
-        assert!(thumb.width() <= 256 && thumb.height() <= 256);
+        let ratio = thumb.width() as f64 / thumb.height() as f64;
+        assert!((ratio - 2.0).abs() < 0.01);
+        assert!(thumb.width().max(thumb.height()) <= 256);
 
         let (width, height, bytes) = load_rgba(dir.path(), &image_rel).unwrap();
         assert_eq!((width, height), (8, 4));
@@ -1747,7 +1749,7 @@ pub fn save_image(
         .save(images.join(&image_name))
         .map_err(|e| format!("保存图片失败: {e}"))?;
 
-    let thumb = image::imageops::thumbnail(&image, 256, 256);
+    let thumb = image::DynamicImage::ImageRgba8(image).thumbnail(256, 256);
     let thumb_name = format!("{hash}.png");
     thumb
         .save(thumbs.join(&thumb_name))
