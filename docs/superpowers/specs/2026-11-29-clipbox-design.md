@@ -272,7 +272,7 @@ CREATE INDEX idx_item_source ON item(source_app);
   "autoPaste": true,
   "maxItems": 500,
   "maxDays": 30,
-  "maxImageMB": 10,
+  "maxImageMb": 10,
   "autostart": false,
   "theme": "system",
   "blacklist": ["1password.exe", "bitwarden.exe", "keepass.exe", "keepassxc.exe", "lastpass.exe"]
