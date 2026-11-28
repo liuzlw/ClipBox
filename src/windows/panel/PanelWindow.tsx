@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Search, Star, Trash2 } from "lucide-react";
 import { api } from "../../lib/ipc";
-import { clampIndex, moveIndex } from "../../lib/nav";
+import { moveIndex } from "../../lib/nav";
 import { friendlySource, relativeTime } from "../../lib/format";
 import type { ItemPreview } from "../../lib/types";
 import { useItems } from "../../hooks/useItems";
@@ -16,10 +16,12 @@ export function PanelWindow() {
   useTheme(settings?.theme ?? "system");
 
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState(0);
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const actingRef = useRef(false);
+  const toastTimer = useRef<number | null>(null);
 
   const favorites = useItems({ pinnedOnly: true, pageSize: 10 });
   const recent = useItems({ query, pageSize: 100 });
@@ -33,15 +35,28 @@ export function PanelWindow() {
     () => [...favorites.items, ...recentWithoutFavorites],
     [favorites.items, recentWithoutFavorites],
   );
-  const selectedItem: ItemPreview | undefined = visible[selected];
+
+  const selectedIndex = visible.findIndex((item) => item.id === selectedId);
+  const selectedItem: ItemPreview | undefined =
+    selectedIndex >= 0 ? visible[selectedIndex] : undefined;
 
   const showToast = useCallback((message: string) => {
+    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     setToast(message);
-    window.setTimeout(() => setToast(null), 2000);
+    toastTimer.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimer.current = null;
+    }, 2000);
   }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
+    };
   }, []);
 
   useEffect(() => {
@@ -50,13 +65,21 @@ export function PanelWindow() {
   }, [settingsError, favorites.error, recent.error, showToast]);
 
   useEffect(() => {
-    setSelected((current) => clampIndex(current, visible.length));
-  }, [visible.length]);
+    if (visible.length === 0) {
+      setSelectedId(null);
+      return;
+    }
+    setSelectedId((current) =>
+      current !== null && visible.some((item) => item.id === current)
+        ? current
+        : visible[0].id,
+    );
+  }, [visible]);
 
   useEffect(() => {
     const unlisten = listen("panel://shown", () => {
       setQuery("");
-      setSelected(0);
+      setSelectedId(null);
       window.setTimeout(() => inputRef.current?.focus(), 0);
     });
     return () => {
@@ -65,20 +88,25 @@ export function PanelWindow() {
   }, []);
 
   useEffect(() => {
-    const node = listRef.current?.querySelector<HTMLElement>(
-      `[data-index="${selected}"]`,
+    if (selectedId === null) return;
+    const node = scrollRef.current?.querySelector<HTMLElement>(
+      `[data-id="${selectedId}"]`,
     );
-    node?.scrollIntoView({ block: "nearest" });
-  }, [selected]);
+    node?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [selectedId]);
 
   const useItem = useCallback(
     async (item: ItemPreview | undefined) => {
-      if (!item) return;
+      if (!item || actingRef.current) return;
+      actingRef.current = true;
       try {
-        const result = await api.pasteItem(item.id, settings?.autoPaste ?? true);
-        if (!result.pasted && result.reason) showToast(result.reason);
+        await api.pasteItem(item.id, settings?.autoPaste ?? true);
       } catch (error) {
+        // The backend hides the panel before reporting `pasted: false`, so a
+        // frontend toast would be invisible; it notifies the OS instead.
         showToast(String(error));
+      } finally {
+        actingRef.current = false;
       }
     },
     [settings?.autoPaste, showToast],
@@ -86,12 +114,15 @@ export function PanelWindow() {
 
   const copyItem = useCallback(
     async (item: ItemPreview | undefined) => {
-      if (!item) return;
+      if (!item || actingRef.current) return;
+      actingRef.current = true;
       try {
         await api.copyItem(item.id);
         await api.hidePanel();
       } catch (error) {
         showToast(String(error));
+      } finally {
+        actingRef.current = false;
       }
     },
     [showToast],
@@ -99,12 +130,15 @@ export function PanelWindow() {
 
   const togglePin = useCallback(
     async (item: ItemPreview | undefined) => {
-      if (!item) return;
+      if (!item || actingRef.current) return;
+      actingRef.current = true;
       try {
         await api.togglePin(item.id);
         await Promise.all([favorites.reload(), recent.reload()]);
       } catch (error) {
         showToast(String(error));
+      } finally {
+        actingRef.current = false;
       }
     },
     [favorites.reload, recent.reload, showToast],
@@ -112,12 +146,15 @@ export function PanelWindow() {
 
   const remove = useCallback(
     async (item: ItemPreview | undefined) => {
-      if (!item) return;
+      if (!item || actingRef.current) return;
+      actingRef.current = true;
       try {
         await api.deleteItem(item.id);
         await Promise.all([favorites.reload(), recent.reload()]);
       } catch (error) {
         showToast(String(error));
+      } finally {
+        actingRef.current = false;
       }
     },
     [favorites.reload, recent.reload, showToast],
@@ -125,6 +162,10 @@ export function PanelWindow() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      // Never intercept keys while an IME (e.g. Chinese input) is composing,
+      // otherwise Enter to confirm a candidate would paste and close the panel.
+      if (event.isComposing || event.keyCode === 229) return;
+
       const target = event.target as HTMLElement;
       const typing =
         target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
@@ -132,12 +173,26 @@ export function PanelWindow() {
         return;
       }
 
+      const actionable =
+        event.key === "Enter" ||
+        event.key === "Delete" ||
+        event.key === "Backspace" ||
+        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d");
+      if (event.repeat && actionable) {
+        event.preventDefault();
+        return;
+      }
+
       if (event.key === "ArrowDown") {
         event.preventDefault();
-        setSelected((current) => moveIndex(current, visible.length, 1));
+        const current = selectedIndex >= 0 ? selectedIndex : 0;
+        const next = moveIndex(current, visible.length, 1);
+        setSelectedId(visible[next]?.id ?? null);
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
-        setSelected((current) => moveIndex(current, visible.length, -1));
+        const current = selectedIndex >= 0 ? selectedIndex : 0;
+        const next = moveIndex(current, visible.length, -1);
+        setSelectedId(visible[next]?.id ?? null);
       } else if (event.key === "Enter") {
         event.preventDefault();
         if (event.ctrlKey || event.metaKey) {
@@ -148,7 +203,7 @@ export function PanelWindow() {
       } else if (event.key === "Escape") {
         event.preventDefault();
         void api.hidePanel();
-      } else if (event.key === "Delete") {
+      } else if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
         void remove(selectedItem);
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d") {
@@ -158,7 +213,7 @@ export function PanelWindow() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visible.length, selectedItem, useItem, copyItem, togglePin, remove]);
+  }, [visible, selectedIndex, selectedItem, useItem, copyItem, togglePin, remove]);
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-[var(--panel)] text-[var(--text)]">
@@ -172,23 +227,26 @@ export function PanelWindow() {
           className="w-full bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
         />
         <span className="shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-          Ctrl+Shift+V
+          {settings?.hotkey ?? "Ctrl+Shift+V"}
         </span>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
         {favorites.items.length > 0 && (
           <div className="px-4 pt-3">
             <div className="mb-2 text-[11px] font-medium text-[var(--muted)]">收藏</div>
             <div className="flex gap-2 overflow-x-auto pb-1">
-              {favorites.items.map((item, index) => (
+              {favorites.items.map((item) => (
                 <button
                   key={item.id}
-                  data-index={index}
-                  onClick={() => setSelected(index)}
-                  onDoubleClick={() => void useItem(item)}
+                  data-id={item.id}
+                  onClick={() => setSelectedId(item.id)}
+                  onDoubleClick={() => {
+                    setSelectedId(item.id);
+                    void useItem(item);
+                  }}
                   className={`flex w-44 shrink-0 flex-col gap-1 rounded-lg border p-2 text-left ${
-                    selected === index
+                    selectedId === item.id
                       ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                       : "border-[var(--border)] hover:bg-[var(--hover)]"
                   }`}
@@ -209,38 +267,46 @@ export function PanelWindow() {
         {visible.length === 0 ? (
           <div className="flex h-52 flex-col items-center justify-center gap-2 text-[var(--muted)]">
             <Search size={28} />
-            <p className="text-sm">没有找到内容</p>
-            <p className="text-xs">复制任意文字或图片后，会出现在这里</p>
+            {recent.loading ? (
+              <p className="text-sm">加载中…</p>
+            ) : query.trim() ? (
+              <p className="text-sm">没有匹配的内容</p>
+            ) : (
+              <>
+                <p className="text-sm">没有找到内容</p>
+                <p className="text-xs">复制任意文字或图片后，会出现在这里</p>
+              </>
+            )}
           </div>
         ) : (
-          <div ref={listRef} className="px-2 pb-2">
-            {recentWithoutFavorites.map((item, index) => {
-              const itemIndex = favorites.items.length + index;
-              return (
-                <button
-                  key={item.id}
-                  data-index={itemIndex}
-                  onClick={() => setSelected(itemIndex)}
-                  onDoubleClick={() => void useItem(item)}
-                  className={`flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left ${
-                    selected === itemIndex
-                      ? "bg-[var(--accent-soft)]"
-                      : "hover:bg-[var(--hover)]"
-                  }`}
-                >
-                  <Thumb item={item} className="h-10 w-12 shrink-0" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm">{item.preview}</span>
-                    <span className="block truncate text-[11px] text-[var(--muted)]">
-                      {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
-                    </span>
+          <div className="px-2 pb-2">
+            {recentWithoutFavorites.map((item) => (
+              <button
+                key={item.id}
+                data-id={item.id}
+                onClick={() => setSelectedId(item.id)}
+                onDoubleClick={() => {
+                  setSelectedId(item.id);
+                  void useItem(item);
+                }}
+                className={`flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left ${
+                  selectedId === item.id
+                    ? "bg-[var(--accent-soft)]"
+                    : "hover:bg-[var(--hover)]"
+                }`}
+              >
+                <Thumb item={item} className="h-10 w-12 shrink-0" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm">{item.preview}</span>
+                  <span className="block truncate text-[11px] text-[var(--muted)]">
+                    {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
                   </span>
-                  {item.pinned && (
-                    <Star size={12} className="shrink-0 fill-amber-400 text-amber-500" />
-                  )}
-                </button>
-              );
-            })}
+                </span>
+                {item.pinned && (
+                  <Star size={12} className="shrink-0 fill-amber-400 text-amber-500" />
+                )}
+              </button>
+            ))}
           </div>
         )}
       </div>

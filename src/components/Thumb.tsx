@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ImageIcon, Type } from "lucide-react";
 import type { ItemPreview } from "../lib/types";
@@ -9,11 +10,14 @@ export function Thumb({
   item: ItemPreview;
   className?: string;
 }) {
-  if (item.kind === "image" && item.thumbPath) {
+  const [failed, setFailed] = useState(false);
+
+  if (item.kind === "image" && item.thumbPath && !failed) {
     return (
       <img
         src={convertFileSrc(item.thumbPath)}
         alt=""
+        onError={() => setFailed(true)}
         className={`rounded object-cover ${className}`}
       />
     );
