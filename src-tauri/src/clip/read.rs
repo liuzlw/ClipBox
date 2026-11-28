@@ -31,12 +31,16 @@ pub fn read(max_image_mb: u64, max_text_bytes: usize) -> Result<Option<Payload>,
     }
 
     if let Ok(image) = clipboard.get_image() {
-        let width = image.width as u32;
-        let height = image.height as u32;
+        let Ok(width) = u32::try_from(image.width) else {
+            return Ok(None);
+        };
+        let Ok(height) = u32::try_from(image.height) else {
+            return Ok(None);
+        };
         if width > 8192 || height > 8192 {
             return Ok(None);
         }
-        if image.bytes.len() as u64 > max_image_mb * 1024 * 1024 {
+        if image.bytes.len() as u64 > max_image_mb.saturating_mul(1024 * 1024) {
             return Ok(None);
         }
         let rgba = image.bytes.to_vec();

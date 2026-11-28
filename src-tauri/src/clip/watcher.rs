@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clipboard_master::{CallbackResult, ClipboardHandler, Master};
 use tauri::{AppHandle, Emitter, Manager};
@@ -32,7 +32,7 @@ impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) -> CallbackResult {
         std::thread::sleep(Duration::from_millis(100));
         if let Err(error) = process(&self.app) {
-            logging::line(&format!("clipboard process failed: {error}"));
+            emit_storage_error(&self.app, &format!("记录失败: {error}"));
         }
         CallbackResult::Next
     }
@@ -43,12 +43,25 @@ impl ClipboardHandler for Handler {
     }
 }
 
+fn settings_snapshot(state: &AppState) -> Settings {
+    state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|e| e.into_inner().clone())
+}
+
+pub fn emit_storage_error(app: &AppHandle, message: &str) {
+    logging::line(message);
+    let _ = app.emit("storage://error", serde_json::json!({ "message": message }));
+}
+
 fn process(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.is_paused() {
         return Ok(());
     }
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let settings = settings_snapshot(&state);
 
     if clip::sensitive::windows_opt_out() {
         return Ok(());
@@ -68,23 +81,13 @@ fn process(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let (image_path, thumb_path, width, height, size_bytes) = match &payload.content {
-        Content::Text(text) => (None, None, None, None, Some(text.len() as i64)),
+    let (width, height, size_bytes) = match &payload.content {
+        Content::Text(text) => (None, None, Some(text.len() as i64)),
         Content::Image {
             width,
             height,
             rgba,
-        } => {
-            let (image_path, thumb_path) =
-                storage::save_image(&state.data_dir, &payload.hash, *width, *height, rgba)?;
-            (
-                Some(image_path),
-                Some(thumb_path),
-                Some(*width),
-                Some(*height),
-                Some(rgba.len() as i64),
-            )
-        }
+        } => (Some(*width), Some(*height), Some(rgba.len() as i64)),
     };
 
     let (source_app, source_title) = match source {
@@ -92,7 +95,7 @@ fn process(app: &AppHandle) -> Result<(), String> {
         None => (None, None),
     };
 
-    let new_item = NewItem {
+    let mut new_item = NewItem {
         kind: match &payload.content {
             Content::Text(_) => "text".into(),
             Content::Image { .. } => "image".into(),
@@ -101,8 +104,8 @@ fn process(app: &AppHandle) -> Result<(), String> {
             Content::Text(text) => Some(text.clone()),
             Content::Image { .. } => None,
         },
-        image_path,
-        thumb_path,
+        image_path: None,
+        thumb_path: None,
         hash: payload.hash,
         source_app,
         source_title,
@@ -111,12 +114,38 @@ fn process(app: &AppHandle) -> Result<(), String> {
         size_bytes,
     };
 
-    {
+    let mut created = Vec::new();
+    let stored = (|| -> Result<(), String> {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
+        if let Content::Image {
+            width,
+            height,
+            rgba,
+        } = &payload.content
+        {
+            // Only write files for a hash we have not stored yet. Re-copying
+            // an existing item must not overwrite or later remove its files.
+            if !db::repo::exists(&connection, &new_item.hash).map_err(|e| e.to_string())? {
+                let (image_path, thumb_path) =
+                    storage::save_image(&state.data_dir, &new_item.hash, *width, *height, rgba)?;
+                created.push(image_path.clone());
+                created.push(thumb_path.clone());
+                new_item.image_path = Some(image_path);
+                new_item.thumb_path = Some(thumb_path);
+            }
+        }
         db::repo::upsert(&connection, &new_item, now_ms()).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if let Err(error) = stored {
+        for relative in created {
+            storage::remove(&state.data_dir, Some(&relative));
+        }
+        return Err(error);
     }
 
     let _ = app.emit("items://changed", serde_json::json!({ "reason": "insert" }));
@@ -127,28 +156,39 @@ fn process(app: &AppHandle) -> Result<(), String> {
 fn maybe_cleanup(app: &AppHandle) {
     let state = app.state::<AppState>();
     {
-        let mut runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if runtime.last_cleanup.elapsed() < Duration::from_secs(60) {
             return;
         }
-        runtime.last_cleanup = std::time::Instant::now();
     }
-    let settings = state.settings.lock().map(|s| s.clone()).unwrap_or_default();
+    let settings = settings_snapshot(&state);
     run_cleanup(app, &settings);
 }
 
 pub fn run_cleanup(app: &AppHandle, settings: &Settings) {
     let state = app.state::<AppState>();
+    {
+        let mut runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        runtime.last_cleanup = Instant::now();
+    }
     let deleted = {
         let Ok(connection) = state.db.lock() else {
+            emit_storage_error(app, "清理失败: 数据库不可用");
             return;
         };
         db::cleanup::cleanup(&connection, now_ms(), settings.max_items, settings.max_days)
     };
-    if let Ok(files) = deleted {
-        for file in files {
-            storage::remove(&state.data_dir, file.image_path.as_deref());
-            storage::remove(&state.data_dir, file.thumb_path.as_deref());
+    match deleted {
+        Err(error) => emit_storage_error(app, &format!("清理失败: {error}")),
+        Ok(files) => {
+            let removed = !files.is_empty();
+            for file in files {
+                storage::remove(&state.data_dir, file.image_path.as_deref());
+                storage::remove(&state.data_dir, file.thumb_path.as_deref());
+            }
+            if removed {
+                let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
+            }
         }
     }
 }

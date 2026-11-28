@@ -7,6 +7,8 @@ use rusqlite::Connection;
 
 use crate::settings::Settings;
 
+const IGNORE_TTL: Duration = Duration::from_secs(2);
+
 pub struct AppState {
     pub db: Mutex<Connection>,
     pub data_dir: PathBuf,
@@ -16,7 +18,7 @@ pub struct AppState {
 
 pub struct RuntimeState {
     pub paused: bool,
-    pub ignore: VecDeque<String>,
+    pub ignore: VecDeque<(String, Instant)>,
     pub last_cleanup: Instant,
     pub prev_hwnd: isize,
 }
@@ -30,7 +32,9 @@ impl AppState {
             runtime: Mutex::new(RuntimeState {
                 paused: false,
                 ignore: VecDeque::new(),
-                last_cleanup: Instant::now() - Duration::from_secs(60),
+                last_cleanup: Instant::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .unwrap_or_else(Instant::now),
                 prev_hwnd: 0,
             }),
         }
@@ -38,7 +42,11 @@ impl AppState {
 
     pub fn take_ignore(&self, hash: &str) -> bool {
         let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = runtime.ignore.iter().position(|item| item == hash) {
+        let now = Instant::now();
+        runtime
+            .ignore
+            .retain(|(_, at)| now.duration_since(*at) < IGNORE_TTL);
+        if let Some(index) = runtime.ignore.iter().position(|(item, _)| item == hash) {
             runtime.ignore.remove(index);
             true
         } else {
@@ -48,7 +56,7 @@ impl AppState {
 
     pub fn remember_own_write(&self, hash: String) {
         let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        runtime.ignore.push_back(hash);
+        runtime.ignore.push_back((hash, Instant::now()));
         while runtime.ignore.len() > 8 {
             runtime.ignore.pop_front();
         }
@@ -101,6 +109,14 @@ mod tests {
         state.remember_own_write("abc".into());
         assert!(state.take_ignore("abc"));
         assert!(!state.take_ignore("abc"));
+    }
+
+    #[test]
+    fn take_ignore_miss_keeps_entry() {
+        let state = state();
+        state.remember_own_write("abc".into());
+        assert!(!state.take_ignore("other"));
+        assert!(state.take_ignore("abc"));
     }
 
     #[test]

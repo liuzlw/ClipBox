@@ -61,6 +61,15 @@ pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i
     )
 }
 
+pub fn exists(conn: &Connection, hash: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM item WHERE hash = ?1)",
+        [hash],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|value| value != 0)
+}
+
 pub fn list(
     conn: &Connection,
     filter: &ListFilter,
@@ -404,6 +413,16 @@ mod tests {
         let detail = get(&conn, id1).unwrap().unwrap();
         assert!(detail.content.is_none());
         assert_eq!(detail.image_path.as_deref(), Some("/tmp/img1.png"));
+    }
+
+    #[test]
+    fn exists_tracks_rows() {
+        let (_dir, conn) = setup();
+        assert!(!exists(&conn, "h1").unwrap());
+        let id = upsert(&conn, &text_item("h1", "hello"), 1000).unwrap();
+        assert!(exists(&conn, "h1").unwrap());
+        delete(&conn, id).unwrap();
+        assert!(!exists(&conn, "h1").unwrap());
     }
 
     #[test]
