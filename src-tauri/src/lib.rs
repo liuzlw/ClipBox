@@ -22,29 +22,40 @@ use crate::state::AppState;
 /// used on restart after the user requests a full data purge. Deleting rows is
 /// not enough because SQLite pages, WAL/SHM files and corruption backups can
 /// retain clipboard history on disk.
-fn purge_data_dir(data_dir: &Path) {
+///
+/// Returns `false` if any critical database file could not be removed, so the
+/// caller can keep the purge marker and retry on the next launch.
+fn purge_data_dir(data_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(data_dir) else {
-        return;
+        return false;
     };
+    let mut ok = true;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        let is_critical = !is_dir && name.starts_with("clipboard.db");
         let should_purge = if is_dir {
             matches!(name.as_ref(), "images" | "thumbs" | "logs")
         } else {
-            name.starts_with("clipboard.db")
-                || matches!(name.as_ref(), "config.json" | "purge.flag")
+            is_critical || matches!(name.as_ref(), "config.json" | "purge.flag")
         };
         if should_purge {
             let path = entry.path();
-            let _ = if is_dir {
+            let result = if is_dir {
                 std::fs::remove_dir_all(&path)
             } else {
                 std::fs::remove_file(&path)
             };
+            if is_critical
+                && let Err(error) = result
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                ok = false;
+            }
         }
     }
+    ok
 }
 
 pub fn now_ms() -> i64 {
@@ -72,6 +83,8 @@ mod purge_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("clipboard.db"), b"db").unwrap();
+        std::fs::write(root.join("clipboard.db-wal"), b"wal").unwrap();
+        std::fs::write(root.join("clipboard.db-shm"), b"shm").unwrap();
         std::fs::write(root.join("clipboard.db.bak"), b"bak").unwrap();
         std::fs::create_dir_all(root.join("images")).unwrap();
         std::fs::write(root.join("images/x.png"), b"x").unwrap();
@@ -79,18 +92,26 @@ mod purge_tests {
         std::fs::write(root.join("thumbs/x.png"), b"x").unwrap();
         std::fs::create_dir_all(root.join("logs")).unwrap();
         std::fs::write(root.join("logs/app.log"), b"log").unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("other/keep.bin"), b"keep").unwrap();
         std::fs::write(root.join("config.json"), b"{}").unwrap();
         std::fs::write(root.join("purge.flag"), b"purge").unwrap();
         std::fs::write(root.join("keep.txt"), b"keep").unwrap();
 
-        purge_data_dir(root);
+        assert!(purge_data_dir(root));
 
-        let names: Vec<_> = std::fs::read_dir(root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["keep.txt".to_string()]);
+        assert!(root.join("keep.txt").exists());
         assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(root.join("other/keep.bin")).unwrap(), b"keep");
+        assert!(!root.join("clipboard.db").exists());
+        assert!(!root.join("clipboard.db-wal").exists());
+        assert!(!root.join("clipboard.db-shm").exists());
+        assert!(!root.join("clipboard.db.bak").exists());
+        assert!(!root.join("images").exists());
+        assert!(!root.join("thumbs").exists());
+        assert!(!root.join("logs").exists());
+        assert!(!root.join("config.json").exists());
+        assert!(!root.join("purge.flag").exists());
     }
 }
 
@@ -123,8 +144,12 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(|error| format!("无法定位数据目录: {error}"))?;
             std::fs::create_dir_all(&data_dir)?;
-            if data_dir.join("purge.flag").exists() {
-                purge_data_dir(&data_dir);
+            let purge_flag = data_dir.join("purge.flag");
+            if purge_flag.exists() && !purge_data_dir(&data_dir) {
+                // Logging is not initialized yet (purge precedes it), so report
+                // on stderr and leave the marker so the next launch retries.
+                let _ = std::fs::write(&purge_flag, b"purge");
+                eprintln!("clipbox: data purge incomplete; will retry on next launch");
             }
             logging::init(&data_dir);
 

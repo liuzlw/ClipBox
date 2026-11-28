@@ -68,10 +68,10 @@ pub fn load_rgba(data_dir: &Path, relative: &str) -> Result<(u32, u32, Vec<u8>),
 pub fn remove(data_dir: &Path, relative: Option<&str>) {
     if let Some(relative) = relative {
         if let Some(path) = safe_join(data_dir, relative) {
-            if let Err(error) = std::fs::remove_file(&path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    logging::line(&format!("remove {} failed: {error}", path.display()));
-                }
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                logging::line(&format!("remove {} failed: {error}", path.display()));
             }
         }
     }

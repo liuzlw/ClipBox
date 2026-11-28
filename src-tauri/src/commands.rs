@@ -286,7 +286,9 @@ pub fn update_settings(
             if let Err(save_error) = before.save(&state.data_dir) {
                 crate::logging::line(&format!("settings rollback save failed: {save_error}"));
             }
-            state.set_hotkey_conflict(Some(next.hotkey.clone()));
+            // Disk has been rolled back to the old working hotkey, so this is
+            // not a persisted conflict: the UI shows a transient error instead.
+            state.set_hotkey_conflict(None);
             let _ = app.emit(
                 "hotkey://conflict",
                 serde_json::json!({ "accelerator": next.hotkey }),
@@ -392,10 +394,11 @@ pub fn open_logs_dir(state: State<'_, AppState>) -> Result<(), String> {
 pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     // Deleting rows leaves data in SQLite pages/WAL and backup files, so mark
     // the directory for a full purge and restart; setup wipes it before the
-    // DB is reopened.
-    tray::apply_pause(&app, true);
+    // DB is reopened. Only pause recording once the marker is durably written,
+    // otherwise a failed purge request must not change the pause state.
     std::fs::write(state.data_dir.join("purge.flag"), b"purge")
         .map_err(|error| format!("无法写入清除标记: {error}"))?;
+    tray::apply_pause(&app, true);
     app.restart();
 }
 
@@ -403,7 +406,7 @@ pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn settings_view_is_flat_camel_case_with_conflict() {
@@ -477,8 +480,8 @@ mod tests {
     fn absolute_joins_relative_paths_only() {
         assert_eq!(absolute(Path::new("/data"), None), None);
         assert_eq!(
-            absolute(Path::new("/data"), Some("images/a.png".into())),
-            Some("/data/images/a.png".to_string())
+            absolute(Path::new("/data"), Some("images/a.png".into())).map(PathBuf::from),
+            Some(Path::new("/data").join("images/a.png"))
         );
     }
 }
