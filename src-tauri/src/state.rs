@@ -1,0 +1,125 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+
+use crate::settings::Settings;
+
+pub struct AppState {
+    pub db: Mutex<Connection>,
+    pub data_dir: PathBuf,
+    pub settings: Mutex<Settings>,
+    pub runtime: Mutex<RuntimeState>,
+}
+
+pub struct RuntimeState {
+    pub paused: bool,
+    pub ignore: VecDeque<String>,
+    pub last_cleanup: Instant,
+    pub prev_hwnd: isize,
+}
+
+impl AppState {
+    pub fn new(connection: Connection, data_dir: PathBuf, settings: Settings) -> Self {
+        Self {
+            db: Mutex::new(connection),
+            data_dir,
+            settings: Mutex::new(settings),
+            runtime: Mutex::new(RuntimeState {
+                paused: false,
+                ignore: VecDeque::new(),
+                last_cleanup: Instant::now() - Duration::from_secs(60),
+                prev_hwnd: 0,
+            }),
+        }
+    }
+
+    pub fn take_ignore(&self, hash: &str) -> bool {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = runtime.ignore.iter().position(|item| item == hash) {
+            runtime.ignore.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remember_own_write(&self, hash: String) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        runtime.ignore.push_back(hash);
+        while runtime.ignore.len() > 8 {
+            runtime.ignore.pop_front();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .paused = paused;
+    }
+
+    pub fn set_prev_hwnd(&self, hwnd: isize) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prev_hwnd = hwnd;
+    }
+
+    pub fn prev_hwnd(&self) -> isize {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prev_hwnd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> AppState {
+        AppState::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+            std::path::PathBuf::new(),
+            crate::settings::Settings::default(),
+        )
+    }
+
+    #[test]
+    fn ignore_hash_is_consumed_once() {
+        let state = state();
+        state.remember_own_write("abc".into());
+        assert!(state.take_ignore("abc"));
+        assert!(!state.take_ignore("abc"));
+    }
+
+    #[test]
+    fn ignore_list_is_bounded() {
+        let state = state();
+        for i in 0..20 {
+            state.remember_own_write(format!("h{i}"));
+        }
+        let len = state.runtime.lock().unwrap().ignore.len();
+        assert_eq!(len, 8);
+    }
+
+    #[test]
+    fn pause_and_prev_hwnd_roundtrip() {
+        let state = state();
+        assert!(!state.is_paused());
+        state.set_paused(true);
+        assert!(state.is_paused());
+        state.set_prev_hwnd(42);
+        assert_eq!(state.prev_hwnd(), 42);
+    }
+}

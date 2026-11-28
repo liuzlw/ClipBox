@@ -2,6 +2,7 @@ pub mod clip;
 pub mod db;
 pub mod logging;
 pub mod settings;
+pub mod state;
 pub mod storage;
 
 pub fn now_ms() -> i64 {
