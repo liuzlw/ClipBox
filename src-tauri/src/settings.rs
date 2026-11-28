@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::io::Write;
 use std::path::Path;
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
@@ -44,13 +45,30 @@ impl Default for Settings {
 impl Settings {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("config.json");
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Settings::default();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Settings::default();
+            }
+            Err(error) => {
+                crate::logging::line(&format!("config read failed: {error}"));
+                return Settings::default();
+            }
         };
         match serde_json::from_str::<Settings>(&raw) {
             Ok(settings) => settings.validated(),
             Err(error) => {
-                crate::logging::line(&format!("config parse failed: {error}"));
+                let backup = path.with_file_name("config.json.bak");
+                match std::fs::copy(&path, &backup) {
+                    Ok(_) => crate::logging::line(&format!(
+                        "config parse failed: {error}; backup saved to {}",
+                        backup.display()
+                    )),
+                    Err(copy_error) => crate::logging::line(&format!(
+                        "config parse failed: {error}; backup to {} failed: {copy_error}",
+                        backup.display()
+                    )),
+                }
                 Settings::default()
             }
         }
@@ -59,7 +77,22 @@ impl Settings {
     pub fn save(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("config.json"), raw).map_err(|e| e.to_string())
+        let final_path = dir.join("config.json");
+        let tmp_path = dir.join("config.json.tmp");
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(raw.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, &final_path)?;
+            Ok(())
+        })();
+
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error.to_string());
+        }
+        Ok(())
     }
 
     pub fn validated(mut self) -> Self {
@@ -69,9 +102,12 @@ impl Settings {
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();
         }
-        if self.hotkey.trim().is_empty() {
-            self.hotkey = DEFAULT_HOTKEY.into();
-        }
+        let hotkey = self.hotkey.trim();
+        self.hotkey = if hotkey.is_empty() {
+            DEFAULT_HOTKEY.into()
+        } else {
+            hotkey.to_string()
+        };
         self.blacklist = normalize_blacklist(&self.blacklist);
         self
     }
@@ -171,5 +207,52 @@ mod tests {
         };
         settings.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), settings.validated());
+        assert!(!dir.path().join("config.json.tmp").exists());
+    }
+
+    #[test]
+    fn invalid_patch_is_rejected_without_mutation() {
+        let mut s = Settings::default();
+        let before = s.clone();
+        assert!(
+            s.apply_patch(serde_json::json!({"maxItems": "abc"}))
+                .is_err()
+        );
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn normalizes_hotkey_whitespace() {
+        let blank: Settings = serde_json::from_str::<Settings>(r#"{"hotkey":"   "}"#)
+            .unwrap()
+            .validated();
+        assert_eq!(blank.hotkey, DEFAULT_HOTKEY);
+
+        let padded: Settings = serde_json::from_str::<Settings>(r#"{"hotkey":" Ctrl+Shift+V "}"#)
+            .unwrap()
+            .validated();
+        assert_eq!(padded.hotkey, "Ctrl+Shift+V");
+    }
+
+    #[test]
+    fn malformed_config_backs_up_and_returns_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{ not json").unwrap();
+
+        assert_eq!(Settings::load(dir.path()), Settings::default());
+
+        let backup = dir.path().join("config.json.bak");
+        assert!(backup.exists());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{ not json");
+        assert!(dir.path().join("config.json").exists());
+    }
+
+    #[test]
+    fn serializes_camel_case_keys() {
+        let raw = serde_json::to_value(Settings::default()).unwrap();
+        assert!(raw.get("autoPaste").is_some());
+        assert!(raw.get("maxImageMb").is_some());
+        assert!(raw.get("auto_paste").is_none());
+        assert!(raw.get("max_image_mb").is_none());
     }
 }
