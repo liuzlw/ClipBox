@@ -1,0 +1,34 @@
+import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { api } from "../lib/ipc";
+import type { SettingsView } from "../lib/types";
+
+export function useSettings() {
+  const [settings, setSettings] = useState<SettingsView | null>(null);
+
+  const reload = useCallback(async () => {
+    try {
+      setSettings(await api.getSettings());
+    } catch (error) {
+      console.error(error);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+    const unSettings = listen<SettingsView>("settings://changed", (event) =>
+      setSettings(event.payload),
+    );
+    const unPaused = listen<{ paused: boolean }>("recording://paused", (event) =>
+      setSettings((current) =>
+        current ? { ...current, paused: event.payload.paused } : current,
+      ),
+    );
+    return () => {
+      void unSettings.then((off) => off());
+      void unPaused.then((off) => off());
+    };
+  }, [reload]);
+
+  return settings;
+}
