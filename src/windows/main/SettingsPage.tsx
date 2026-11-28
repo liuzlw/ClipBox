@@ -1,3 +1,344 @@
-export function SettingsPage({ onBack }: { onBack: () => void; onToast: (message: string) => void }) {
-  return (<div className="p-6 text-sm"><button onClick={onBack} className="text-[var(--accent)]">返回</button></div>);
+import { useCallback, useEffect, useState } from "react";
+import type { ReactNode } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { ArrowLeft, FolderOpen, Trash2 } from "lucide-react";
+import { api } from "../../lib/ipc";
+import { formatBytes } from "../../lib/format";
+import type { Settings, SettingsView, Stats } from "../../lib/types";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { Toast } from "../../components/Toast";
+
+export function SettingsPage({
+  onBack,
+  onToast,
+}: {
+  onBack: () => void;
+  onToast: (message: string) => void;
+}) {
+  const [view, setView] = useState<SettingsView | null>(null);
+  const [blacklistText, setBlacklistText] = useState("");
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [conflict, setConflict] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const notify = useCallback(
+    (message: string) => {
+      setToast(message);
+      onToast(message);
+      window.setTimeout(() => setToast(null), 2000);
+    },
+    [onToast],
+  );
+
+  const load = useCallback(async () => {
+    try {
+      const current = await api.getSettings();
+      setView(current);
+      setBlacklistText(current.blacklist.join("\n"));
+      setConflict(current.hotkeyConflict);
+      api
+        .getStats()
+        .then(setStats)
+        .catch(() => undefined);
+    } catch (error) {
+      notify(String(error));
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void load();
+    const unConflict = listen<{ accelerator: string }>("hotkey://conflict", (event) => {
+      setConflict(event.payload.accelerator);
+      notify(`热键 ${event.payload.accelerator} 被其他程序占用`);
+    }).catch(() => null);
+    const unItems = listen("items://changed", () => {
+      api
+        .getStats()
+        .then(setStats)
+        .catch(() => undefined);
+    }).catch(() => null);
+    return () => {
+      void unConflict.then((off) => off?.());
+      void unItems.then((off) => off?.());
+    };
+  }, [load, notify]);
+
+  if (!view) {
+    return (
+      <div className="relative flex h-full flex-col bg-[var(--bg)] text-[var(--text)]">
+        <div className="p-6 text-sm text-[var(--muted)]">加载中…</div>
+        <Toast message={toast} />
+      </div>
+    );
+  }
+
+  const patch = (values: Partial<SettingsView>) =>
+    setView((current) => (current ? { ...current, ...values } : current));
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const payload: Partial<Settings> = {
+        hotkey: view.hotkey,
+        autoPaste: view.autoPaste,
+        maxItems: view.maxItems,
+        maxDays: view.maxDays,
+        maxImageMb: view.maxImageMb,
+        autostart: view.autostart,
+        theme: view.theme,
+        blacklist: blacklistText.split(/\r?\n/),
+      };
+      const saved = await api.updateSettings(payload);
+      setView(saved);
+      setBlacklistText(saved.blacklist.join("\n"));
+      setConflict(saved.hotkeyConflict);
+      document.documentElement.dataset.theme =
+        saved.theme === "system"
+          ? window.matchMedia("(prefers-color-scheme: dark)").matches
+            ? "dark"
+            : "light"
+          : saved.theme;
+      notify("设置已保存");
+    } catch (error) {
+      notify(String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="relative flex h-full flex-col bg-[var(--bg)] text-[var(--text)]">
+      <header className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-3">
+        <button
+          onClick={onBack}
+          className="flex items-center gap-1 rounded-lg px-2 py-1 text-sm text-[var(--muted)] hover:bg-[var(--hover)]"
+        >
+          <ArrowLeft size={16} />
+          返回
+        </button>
+        <span className="text-sm font-medium">设置</span>
+        <button
+          onClick={() => void save()}
+          disabled={saving}
+          className="ml-auto rounded-lg bg-[var(--accent)] px-4 py-1.5 text-sm text-white hover:opacity-90 disabled:opacity-50"
+        >
+          {saving ? "保存中…" : "保存"}
+        </button>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        <div className="mx-auto max-w-2xl space-y-5">
+          {conflict && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">
+              热键 {conflict} 被其他程序占用，请更换后保存。
+            </div>
+          )}
+
+          <Section title="通用">
+            <Row label="全局热键" hint="例如 Ctrl+Shift+V；冲突时请更换">
+              <input
+                value={view.hotkey}
+                onChange={(event) => patch({ hotkey: event.target.value })}
+                className="w-44 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-sm outline-none focus:border-[var(--accent)]"
+              />
+            </Row>
+            <Row label="选中后自动粘贴" hint="关闭后仅复制到剪贴板">
+              <Toggle
+                checked={view.autoPaste}
+                onChange={(autoPaste) => patch({ autoPaste })}
+              />
+            </Row>
+            <Row label="开机自启" hint="静默启动到托盘">
+              <Toggle
+                checked={view.autostart}
+                onChange={(autostart) => patch({ autostart })}
+              />
+            </Row>
+            <Row label="主题">
+              <select
+                value={view.theme}
+                onChange={(event) =>
+                  patch({ theme: event.target.value as Settings["theme"] })
+                }
+                className="rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-sm outline-none"
+              >
+                <option value="system">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+              </select>
+            </Row>
+          </Section>
+
+          <Section title="保留策略">
+            <Row label="最多保留条数" hint="100–5000，收藏项不受限制">
+              <NumberInput
+                value={view.maxItems}
+                min={100}
+                max={5000}
+                onChange={(maxItems) => patch({ maxItems })}
+              />
+            </Row>
+            <Row label="最多保留天数" hint="0 表示不限">
+              <NumberInput
+                value={view.maxDays}
+                min={0}
+                max={365}
+                onChange={(maxDays) => patch({ maxDays })}
+              />
+            </Row>
+            <Row label="单张图片上限" hint="MB，超出不记录">
+              <NumberInput
+                value={view.maxImageMb}
+                min={1}
+                max={100}
+                onChange={(maxImageMb) => patch({ maxImageMb })}
+              />
+            </Row>
+          </Section>
+
+          <Section title="敏感内容">
+            <Row label="不记录以下应用" hint="每行一个进程名，大小写不敏感">
+              <textarea
+                value={blacklistText}
+                onChange={(event) => setBlacklistText(event.target.value)}
+                rows={5}
+                className="w-full rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 font-mono text-xs outline-none focus:border-[var(--accent)]"
+              />
+            </Row>
+          </Section>
+
+          <Section title="存储">
+            <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
+              <Stat label="总条目" value={stats ? String(stats.total) : "—"} />
+              <Stat label="文本" value={stats ? String(stats.textCount) : "—"} />
+              <Stat label="图片" value={stats ? String(stats.imageCount) : "—"} />
+              <Stat label="占用空间" value={stats ? formatBytes(stats.diskBytes) : "—"} />
+            </div>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                onClick={() => {
+                  void api.openLogsDir().catch((error) => notify(String(error)));
+                }}
+                className="flex items-center gap-1 rounded-lg border border-[var(--border)] px-3 py-1.5 text-sm hover:bg-[var(--hover)]"
+              >
+                <FolderOpen size={14} />
+                打开日志目录
+              </button>
+              <button
+                onClick={() => setConfirmClear(true)}
+                className="flex items-center gap-1 rounded-lg border border-red-200 px-3 py-1.5 text-sm text-red-500 hover:bg-red-50"
+              >
+                <Trash2 size={14} />
+                清除全部数据
+              </button>
+            </div>
+          </Section>
+        </div>
+      </div>
+
+      <ConfirmDialog
+        open={confirmClear}
+        title="清除全部数据？"
+        body="将删除所有历史记录、图片和设置，并立即重启应用。此操作不可撤销。"
+        confirmText="清除并重启"
+        danger
+        onCancel={() => setConfirmClear(false)}
+        onConfirm={() => {
+          setConfirmClear(false);
+          notify("正在清除…");
+          void api.clearAllData().catch((error) => notify(String(error)));
+        }}
+      />
+
+      <Toast message={toast} />
+    </div>
+  );
+}
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
+      <h2 className="mb-3 text-sm font-semibold">{title}</h2>
+      <div className="space-y-3">{children}</div>
+    </section>
+  );
+}
+
+function Row({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-4">
+      <div className="min-w-0">
+        <div className="text-sm">{label}</div>
+        {hint && <div className="mt-0.5 text-[11px] text-[var(--muted)]">{hint}</div>}
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function Toggle({
+  checked,
+  onChange,
+}: {
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <button
+      onClick={() => onChange(!checked)}
+      className={`relative h-6 w-11 rounded-full transition ${
+        checked ? "bg-[var(--accent)]" : "bg-[var(--border)]"
+      }`}
+      role="switch"
+      aria-checked={checked}
+    >
+      <span
+        className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition ${
+          checked ? "left-[22px]" : "left-0.5"
+        }`}
+      />
+    </button>
+  );
+}
+
+function NumberInput({
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <input
+      type="number"
+      value={value}
+      min={min}
+      max={max}
+      onChange={(event) => onChange(Number(event.target.value))}
+      className="w-24 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-sm outline-none focus:border-[var(--accent)]"
+    />
+  );
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg bg-[var(--hover)] p-3">
+      <div className="text-[11px] text-[var(--muted)]">{label}</div>
+      <div className="mt-1 text-base font-semibold">{value}</div>
+    </div>
+  );
 }

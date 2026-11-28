@@ -12,6 +12,7 @@ import { Toast } from "../../components/Toast";
 import { ItemList } from "./ItemList";
 import { Sidebar } from "./Sidebar";
 import { SettingsPage } from "./SettingsPage";
+import { DetailOverlay } from "./DetailOverlay";
 
 export function MainWindow() {
   const { settings, error: settingsError } = useSettings();
@@ -24,6 +25,7 @@ export function MainWindow() {
   const [sources, setSources] = useState<SourceCount[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number; item: ItemPreview } | null>(null);
+  const [detail, setDetail] = useState<ItemPreview | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -66,6 +68,7 @@ export function MainWindow() {
 
   const openSettings = useCallback(() => {
     setMenu(null);
+    setDetail(null);
     setConfirmClear(false);
     if (toastTimer.current !== null) {
       window.clearTimeout(toastTimer.current);
@@ -96,9 +99,7 @@ export function MainWindow() {
       .then((next) => {
         setSources(next);
         setSource((current) =>
-          current !== null &&
-          next.length > 0 &&
-          !next.some((entry) => entry.source === current)
+          current !== null && !next.some((entry) => entry.source === current)
             ? null
             : current,
         );
@@ -173,6 +174,7 @@ export function MainWindow() {
         openSettings();
       } else if (event.key === "Escape") {
         setMenu(null);
+        setDetail(null);
         setConfirmClear(false);
       } else if (
         event.key === "Delete" &&
@@ -196,6 +198,7 @@ export function MainWindow() {
           label: menu.item.pinned ? "取消收藏" : "收藏",
           onClick: () => void togglePin(menu.item),
         },
+        { label: "查看详情", onClick: () => setDetail(menu.item) },
         { label: "删除", danger: true, onClick: () => void deleteItem(menu.item.id) },
       ]
     : [];
@@ -287,6 +290,14 @@ export function MainWindow() {
           y={menu.y}
           actions={actions}
           onClose={() => setMenu(null)}
+        />
+      )}
+
+      {detail && (
+        <DetailOverlay
+          item={detail}
+          onClose={() => setDetail(null)}
+          onToast={showToast}
         />
       )}
 
