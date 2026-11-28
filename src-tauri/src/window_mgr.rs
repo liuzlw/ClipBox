@@ -114,6 +114,19 @@ pub fn register_panel_events(app: &AppHandle) {
     });
 }
 
+pub fn register_main_events(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let target = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close();
+            let _ = target.hide();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
