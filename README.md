@@ -1,7 +1,90 @@
-# Tauri + React + Typescript
+# ClipBox
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+Windows 本地剪贴板历史工具：自动记录复制的文本和图片，按全局热键唤出面板，键盘选中即可粘贴回原窗口。
 
-## Recommended IDE Setup
+## 功能
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+- **文本 / 图片采集**：自动监听系统剪贴板，文本与图片都会进入历史；相同内容自动去重，重复复制只更新时间和来源。
+- **热键面板**：默认 `Ctrl+Shift+V` 在鼠标所在屏幕弹出，支持搜索与收藏区。
+- **主窗口**：左侧按「全部 / 文本 / 图片 / 收藏 / 来源应用」筛选，右侧列表支持搜索、分页、收藏、查看详情与删除。
+- **敏感信息保护**：识别 Windows 剪贴板隐私格式；可配置应用黑名单（默认包含常见密码管理器）；托盘可一键暂停记录。
+- **保留策略**：限制最多条数、最多天数、单张图片大小；收藏项不受自动清理影响。
+- **托盘常驻**：打开面板、暂停记录、进入设置、退出。
+- **开机自启**：可在设置中开启。
+- **单实例**：重复启动会唤起已有实例，不会创建多个进程。
+- **浅色 / 深色主题**：跟随系统或手动切换。
+
+## 隐私
+
+- 完全离线运行，不发起任何网络请求。
+- 无需账号，无遥测、无统计上报。
+- 所有数据仅保存在本机 `%APPDATA%\com.clipbox.app`（数据库、图片、缩略图、配置与日志）。
+
+## 安装
+
+1. 从 Releases 下载 `ClipBox_x.y.z_x64-setup.exe`。
+2. 系统要求：Windows 10 1809+ 或 Windows 11，x64。
+3. 当前安装包未做代码签名，Windows SmartScreen 可能出现提示，点击「更多信息 → 仍要运行」即可继续。
+
+## 使用
+
+| 位置 | 快捷键 | 行为 |
+| --- | --- | --- |
+| 全局 | `Ctrl+Shift+V` | 显示 / 隐藏热键面板（可在设置中修改） |
+| 面板 | `↑` / `↓` | 在列表中上移 / 下移选择 |
+| 面板 | `Enter` | 写入剪贴板并按设置自动粘贴 |
+| 面板 | `Ctrl+Enter` | 仅复制到剪贴板并关闭面板 |
+| 面板 | `Ctrl+D` | 收藏 / 取消收藏选中项 |
+| 面板 | `Delete` | 删除选中项 |
+| 面板 | `Esc` | 关闭面板 |
+| 主窗口 | `Ctrl+F` | 聚焦搜索框 |
+| 主窗口 | `Ctrl+,` | 打开设置 |
+| 主窗口 | `Delete` | 删除选中项 |
+
+主窗口双击条目可复制到剪贴板（不模拟粘贴）；右键菜单提供收藏、复制、删除等操作。
+
+## 开发
+
+环境要求：
+
+- Node.js 22+
+- Rust stable（安装方式见 [rustup](https://rustup.rs)）
+- Windows 开发需 WebView2；macOS 开发需 Xcode Command Line Tools
+
+```bash
+npm install
+npm run tauri dev
+```
+
+仅本地编译、不生成安装包：
+
+```bash
+npm run tauri build -- --no-bundle
+```
+
+Windows 安装包由 `.github/workflows/build-windows.yml` 在 `windows-latest` 上构建：推送到 `main` 或发起 PR 时生成构建产物，推送 `v*` 标签时额外生成 SHA256SUMS 并创建草稿 Release。
+
+## 测试
+
+```bash
+npm test
+npm run typecheck
+cd src-tauri && cargo test
+```
+
+## 已知限制
+
+- 暂无自动更新，需要手动下载新版本安装。
+- macOS 仅用于开发调试：自动粘贴依赖 Windows 的前景窗口检测与焦点还原，macOS 上选中条目只会复制到剪贴板，不会自动粘贴。
+- 安装包未签名，首次运行可能触发 SmartScreen 提示。
+- 图片与文本有大小限制：文本 1 MB，图片默认 10 MB（可在 1–100 MB 间调整），宽或高超过 8192 像素的图片不记录。
+- 清除全部数据需在设置页操作，操作后应用会重启。
+
+## 项目结构
+
+```
+src/            React 前端（面板、主窗口、设置、组件与 hooks）
+src-tauri/      Rust 后端（剪贴板监听、数据库、粘贴、热键、托盘、命令）
+docs/           设计规格与实现计划
+.github/        Windows 构建与发布工作流
+```
