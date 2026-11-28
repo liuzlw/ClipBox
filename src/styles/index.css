@@ -56,3 +56,6 @@ body {
 :root[data-theme="dark"] .text-amber-700 { color: #fbbf24; }
 :root[data-theme="dark"] .bg-red-50 { background-color: rgba(239, 68, 68, 0.12); }
 :root[data-theme="dark"] .border-red-200 { border-color: rgba(239, 68, 68, 0.35); }
+:root[data-theme="dark"] .hover\:bg-red-50:hover { background-color: rgba(239, 68, 68, 0.12); }
+:root[data-theme="dark"] .text-red-500 { color: #f87171; }
+:root[data-theme="dark"] .text-red-600 { color: #f87171; }
