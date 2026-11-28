@@ -255,8 +255,8 @@ CREATE INDEX idx_item_source ON item(source_app);
 ### 5.2 存储规则
 
 - **去重**：以 `hash` 唯一。重复复制执行 `INSERT ... ON CONFLICT(hash) DO UPDATE`，只更新 `updated_at`、`source_app`、`source_title`、`size_bytes`，保留 `pinned`。
-  - 文本 hash：`sha256(文本 UTF-8 字节)`。
-  - 图片 hash：`sha256(宽 × 高 RGBA 原始像素)`，使同一截图从不同来源、不同编码复制时仍能去重。
+  - 文本 hash：`sha256("clipbox:text\0" + 文本 UTF-8 字节)`。
+  - 图片 hash：`sha256("clipbox:image\0" + 宽 LE + 高 LE + RGBA 原始像素)`，使同一截图从不同来源、不同编码复制时仍能去重；域前缀保证文本与图片的 hash 永不互相碰撞。
 - **排序**：`pinned DESC, updated_at DESC`。面板收藏区取 `pinned=1` 最近 10 条；最近列表排除已展示的收藏项（前端按 id 去重）。
 - **文本截断**：列表接口只返回前 200 个字符的 `preview`；全文通过 `get_item` 获取。
 - **图片**：原图 `images/{hash}.png`，缩略图 `thumbs/{hash}.png`（最长边 256px，保持宽高比，保留透明通道）。数据库只存相对路径、宽高、字节数；IPC 返回基于应用数据目录的绝对路径，前端用 `convertFileSrc` 转换为 `asset:` 资源地址。删除条目时同步删除两个文件；清空时删除目录内容。

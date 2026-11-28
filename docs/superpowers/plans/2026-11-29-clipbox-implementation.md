@@ -1827,7 +1827,7 @@ mod tests {
     fn hashes_text_to_known_sha256() {
         assert_eq!(
             hash_text("hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+            "cc5a6375c61784ef72b5f14b9850f99bc2dea70d27a8ed1dea38894206fc27d5"
         );
     }
 
@@ -1835,7 +1835,11 @@ mod tests {
     fn image_hash_depends_on_pixels_and_size() {
         let pixels = vec![0u8; 4 * 2 * 2];
         assert_eq!(hash_image(2, 2, &pixels), hash_image(2, 2, &pixels));
-        assert_ne!(hash_image(2, 2, &pixels), hash_image(2, 1, &pixels[..8]));
+        let same_len = vec![0u8; 4 * 2 * 6];
+        assert_ne!(
+            hash_image(2, 6, &same_len),
+            hash_image(3, 4, &same_len)
+        );
         let mut changed = pixels.clone();
         changed[0] = 255;
         assert_ne!(hash_image(2, 2, &pixels), hash_image(2, 2, &changed));
@@ -1888,12 +1892,14 @@ use sha2::{Digest, Sha256};
 
 pub fn hash_text(text: &str) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"clipbox:text\0");
     hasher.update(text.as_bytes());
     hex(hasher.finalize())
 }
 
 pub fn hash_image(width: u32, height: u32, rgba: &[u8]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"clipbox:image\0");
     hasher.update(width.to_le_bytes());
     hasher.update(height.to_le_bytes());
     hasher.update(rgba);
@@ -1901,11 +1907,13 @@ pub fn hash_image(width: u32, height: u32, rgba: &[u8]) -> String {
 }
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
-    bytes
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    use std::fmt::Write;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 ```
 
@@ -1916,10 +1924,9 @@ pub fn is_blacklisted(app: Option<&str>, blacklist: &[String]) -> bool {
     let Some(app) = app else {
         return false;
     };
-    let app = app.to_ascii_lowercase();
     blacklist
         .iter()
-        .any(|entry| entry.trim().eq_ignore_ascii_case(&app))
+        .any(|entry| entry.trim().eq_ignore_ascii_case(app))
 }
 
 #[cfg(windows)]
@@ -1929,9 +1936,13 @@ pub fn windows_opt_out() -> bool {
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::core::w;
 
+    // SAFETY: These clipboard calls run on the single monitor thread. Every
+    // successful OpenClipboard is balanced by CloseClipboard before returning,
+    // and every successful GlobalLock is released with GlobalUnlock while the
+    // clipboard stays open, so the locked contents cannot change underneath us.
     unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
@@ -1944,18 +1955,27 @@ pub fn windows_opt_out() -> bool {
             return true;
         }
         if include != 0 && IsClipboardFormatAvailable(include).is_ok() {
-            if OpenClipboard(None).is_ok() {
-                let mut skip = false;
-                if let Ok(handle) = GetClipboardData(include) {
-                    let pointer = GlobalLock(HGLOBAL(handle.0));
+            // Fail closed: if the clipboard is locked we cannot read the
+            // opt-out flag, so treat the content as sensitive.
+            if OpenClipboard(None).is_err() {
+                return true;
+            }
+            let mut skip = true;
+            if let Ok(handle) = GetClipboardData(include) {
+                let mem = HGLOBAL(handle.0);
+                if GlobalSize(mem) >= std::mem::size_of::<u32>() {
+                    let pointer = GlobalLock(mem);
                     if !pointer.is_null() {
+                        // SAFETY: GlobalSize confirmed the payload is at least
+                        // u32-sized and GlobalLock returned a valid non-null
+                        // pointer that stays locked until GlobalUnlock below.
                         skip = *(pointer as *const u32) == 0;
-                        let _ = GlobalUnlock(HGLOBAL(handle.0));
+                        let _ = GlobalUnlock(mem);
                     }
                 }
-                let _ = CloseClipboard();
-                return skip;
             }
+            let _ = CloseClipboard();
+            return skip;
         }
     }
     false
@@ -2005,8 +2025,10 @@ pub fn foreground() -> Option<SourceInfo> {
             return Some(SourceInfo { app: None, title });
         }
 
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut path_buf = [0u16; 1024];
+        let Some(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() else {
+            return Some(SourceInfo { app: None, title });
+        };
+        let mut path_buf = [0u16; 32768];
         let mut size = path_buf.len() as u32;
         let app = QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), PWSTR(path_buf.as_mut_ptr()), &mut size)
             .ok()
