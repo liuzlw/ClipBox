@@ -17,6 +17,8 @@ export function Thumb({
       <img
         src={convertFileSrc(item.thumbPath)}
         alt=""
+        loading="lazy"
+        decoding="async"
         onError={() => setFailed(true)}
         className={`rounded object-cover ${className}`}
       />

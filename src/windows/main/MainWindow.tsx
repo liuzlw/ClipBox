@@ -44,6 +44,11 @@ export function MainWindow() {
     pinnedOnly: category === "pinned",
   });
 
+  // Selection is only valid while the item is in the currently visible list.
+  const selectedItem = items.find((item) => item.id === selectedId);
+  const hasFilter =
+    query.trim().length > 0 || category !== "all" || source !== null;
+
   const showToast = useCallback((message: string) => {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     setToast(message);
@@ -59,28 +64,63 @@ export function MainWindow() {
     };
   }, []);
 
+  const openSettings = useCallback(() => {
+    setMenu(null);
+    setConfirmClear(false);
+    if (toastTimer.current !== null) {
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+    setToast(null);
+    setView("settings");
+  }, []);
+
   useEffect(() => {
     const message = settingsError ?? listError;
     if (message) showToast(message);
   }, [settingsError, listError, showToast]);
 
+  useEffect(() => {
+    if (
+      selectedId !== null &&
+      !loading &&
+      !items.some((item) => item.id === selectedId)
+    ) {
+      setSelectedId(null);
+    }
+  }, [selectedId, loading, items]);
+
   const reloadSources = useCallback(() => {
-    api.getSources().then(setSources).catch(() => undefined);
+    api
+      .getSources()
+      .then((next) => {
+        setSources(next);
+        setSource((current) =>
+          current !== null &&
+          next.length > 0 &&
+          !next.some((entry) => entry.source === current)
+            ? null
+            : current,
+        );
+      })
+      .catch((reason) => {
+        console.error("加载来源失败", reason);
+      });
   }, []);
 
   useEffect(() => {
     reloadSources();
-    const unItems = listen("items://changed", reloadSources);
-    const unNav = listen("nav://settings", () => setView("settings"));
+    const unItems = listen("items://changed", reloadSources).catch(() => null);
+    const unNav = listen("nav://settings", openSettings).catch(() => null);
     const unStorage = listen<{ message: string }>("storage://error", (event) =>
       showToast(event.payload.message),
-    );
+    ).catch(() => null);
     return () => {
-      void unItems.then((off) => off());
-      void unNav.then((off) => off());
-      void unStorage.then((off) => off());
+      void unItems.then((off) => off?.());
+      void unNav.then((off) => off?.());
+      void unStorage.then((off) => off?.());
     };
-  }, [reloadSources, showToast]);
+  }, [reloadSources, openSettings, showToast]);
 
   const copyItem = useCallback(
     async (item: ItemPreview) => {
@@ -110,14 +150,14 @@ export function MainWindow() {
     async (id: number) => {
       try {
         await api.deleteItem(id);
-        if (selectedId === id) setSelectedId(null);
+        setSelectedId((current) => (current === id ? null : current));
         await reload();
         showToast("已删除");
       } catch (error) {
         showToast(String(error));
       }
     },
-    [reload, selectedId, showToast],
+    [reload, showToast],
   );
 
   useEffect(() => {
@@ -130,18 +170,24 @@ export function MainWindow() {
         searchRef.current?.focus();
       } else if ((event.ctrlKey || event.metaKey) && event.key === ",") {
         event.preventDefault();
-        setView("settings");
+        openSettings();
       } else if (event.key === "Escape") {
         setMenu(null);
         setConfirmClear(false);
-      } else if (event.key === "Delete" && !typing && selectedId !== null) {
+      } else if (
+        event.key === "Delete" &&
+        !typing &&
+        view === "history" &&
+        !confirmClear &&
+        selectedItem
+      ) {
         event.preventDefault();
-        void deleteItem(selectedId);
+        void deleteItem(selectedItem.id);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedId, deleteItem]);
+  }, [selectedItem, deleteItem, view, confirmClear, openSettings]);
 
   const actions: MenuAction[] = menu
     ? [
@@ -167,10 +213,14 @@ export function MainWindow() {
         onChangeCategory={(next) => {
           setCategory(next);
           setSource(null);
+          setSelectedId(null);
+          setMenu(null);
         }}
         onChangeSource={(next) => {
           setSource(next);
           setCategory("all");
+          setSelectedId(null);
+          setMenu(null);
         }}
       />
 
@@ -181,7 +231,11 @@ export function MainWindow() {
             <input
               ref={searchRef}
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setSelectedId(null);
+                setMenu(null);
+              }}
               placeholder="搜索文本内容…"
               className="w-full bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
             />
@@ -194,13 +248,15 @@ export function MainWindow() {
           <button
             onClick={() => setConfirmClear(true)}
             title="清空历史"
+            aria-label="清空历史"
             className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-red-500"
           >
             <Trash2 size={18} />
           </button>
           <button
-            onClick={() => setView("settings")}
+            onClick={openSettings}
             title="设置"
+            aria-label="设置"
             className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
           >
             <Settings size={18} />
@@ -211,11 +267,13 @@ export function MainWindow() {
           items={items}
           total={total}
           loading={loading}
+          hasFilter={hasFilter}
           selectedId={selectedId}
           onSelect={setSelectedId}
           onOpen={(item) => void copyItem(item)}
           onContextMenu={(event, item) => {
             event.preventDefault();
+            event.stopPropagation();
             setSelectedId(item.id);
             setMenu({ x: event.clientX, y: event.clientY, item });
           }}
