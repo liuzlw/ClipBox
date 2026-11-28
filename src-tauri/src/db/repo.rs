@@ -3,9 +3,16 @@
 use super::model::{ItemDetail, ItemPage, ItemPreview, ListFilter, NewItem};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-const PREVIEW_COLUMNS: &str = "id, kind, CASE WHEN kind='text' THEN substr(content,1,200) ELSE COALESCE(source_app,'图片') END, thumb_path, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at";
+const PREVIEW_COLUMNS: &str = "id, kind, CASE WHEN kind='text' THEN COALESCE(substr(content,1,200),'') ELSE COALESCE(source_app,'图片') END, thumb_path, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at";
 
-const FILTER_SQL: &str = "(?1 IS NULL OR content LIKE '%' || ?1 || '%') AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR source_app = ?3) AND (?4 = 0 OR pinned = 1)";
+const FILTER_SQL: &str = r#"(?1 IS NULL OR content LIKE '%' || ?1 || '%' ESCAPE '\') AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR source_app = ?3) AND (?4 = 0 OR pinned = 1)"#;
+
+fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
 
 fn row_to_preview(row: &Row<'_>) -> rusqlite::Result<ItemPreview> {
     Ok(ItemPreview {
@@ -24,6 +31,7 @@ fn row_to_preview(row: &Row<'_>) -> rusqlite::Result<ItemPreview> {
     })
 }
 
+// hash is content-derived, so kind/content/image geometry never change on conflict.
 pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i64> {
     conn.query_row(
         "INSERT INTO item (kind, content, image_path, thumb_path, hash, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at)
@@ -57,7 +65,7 @@ pub fn list(
     offset: i64,
     limit: i64,
 ) -> rusqlite::Result<ItemPage> {
-    let query = filter.query.as_deref();
+    let query = filter.query.as_deref().map(escape_like);
     let kind = filter.kind.as_deref();
     let source = filter.source.as_deref();
     let pinned_only = if filter.pinned_only { 1i64 } else { 0i64 };
@@ -68,14 +76,14 @@ pub fn list(
     let mut stmt = conn.prepare(&sql)?;
     let items = stmt
         .query_map(
-            params![query, kind, source, pinned_only, limit, offset],
+            params![query.as_deref(), kind, source, pinned_only, limit, offset],
             row_to_preview,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let total: i64 = conn.query_row(
         &format!("SELECT COUNT(*) FROM item WHERE {FILTER_SQL}"),
-        params![query, kind, source, pinned_only],
+        params![query.as_deref(), kind, source, pinned_only],
         |row| row.get(0),
     )?;
 
@@ -125,6 +133,22 @@ fn text_item(hash: &str, content: &str) -> NewItem {
         width: None,
         height: None,
         size_bytes: Some(content.len() as i64),
+    }
+}
+
+#[cfg(test)]
+fn image_item(hash: &str, source_app: Option<&str>) -> NewItem {
+    NewItem {
+        kind: "image".into(),
+        content: None,
+        image_path: Some(format!("/tmp/{hash}.png")),
+        thumb_path: Some(format!("/tmp/{hash}_thumb.png")),
+        hash: hash.into(),
+        source_app: source_app.map(str::to_owned),
+        source_title: None,
+        width: Some(800),
+        height: Some(600),
+        size_bytes: Some(1024),
     }
 }
 
@@ -185,5 +209,142 @@ mod tests {
         let detail = get(&conn, id).unwrap().unwrap();
         assert_eq!(detail.content.as_deref(), Some("hello world"));
         assert!(detail.image_path.is_none());
+    }
+
+    #[test]
+    fn search_escapes_like_wildcards() {
+        let (_dir, conn) = setup();
+        upsert(&conn, &text_item("h1", "100% done"), 1000).unwrap();
+        upsert(&conn, &text_item("h2", "100x done"), 2000).unwrap();
+        upsert(&conn, &text_item("h3", "a_b"), 3000).unwrap();
+        upsert(&conn, &text_item("h4", "axb"), 4000).unwrap();
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                query: Some("100%".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].preview, "100% done");
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                query: Some("a_b".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].preview, "a_b");
+    }
+
+    #[test]
+    fn list_filters_kind_source_and_pinned() {
+        let (_dir, conn) = setup();
+        let text_id = upsert(&conn, &text_item("h1", "hello"), 1000).unwrap();
+        let image_id = upsert(&conn, &image_item("img1", Some("code.exe")), 2000).unwrap();
+        set_pinned(&conn, text_id, true).unwrap();
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                kind: Some("image".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, image_id);
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                source: Some("chrome.exe".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, text_id);
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                source: Some("code.exe".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, image_id);
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                pinned_only: true,
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, text_id);
+    }
+
+    #[test]
+    fn upsert_preserves_created_at() {
+        let (_dir, conn) = setup();
+        let id = upsert(&conn, &text_item("h1", "hello"), 1000).unwrap();
+        upsert(&conn, &text_item("h1", "hello"), 2000).unwrap();
+        let item = get(&conn, id).unwrap().unwrap();
+        assert_eq!(item.base.created_at, 1000);
+        assert_eq!(item.base.updated_at, 2000);
+    }
+
+    #[test]
+    fn image_preview_falls_back_to_source_or_placeholder() {
+        let (_dir, conn) = setup();
+        let id1 = upsert(&conn, &image_item("img1", Some("code.exe")), 1000).unwrap();
+        upsert(&conn, &image_item("img2", None), 2000).unwrap();
+
+        let page = list(
+            &conn,
+            &ListFilter {
+                kind: Some("image".into()),
+                ..Default::default()
+            },
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].preview, "图片");
+        assert_eq!(page.items[1].preview, "code.exe");
+
+        let detail = get(&conn, id1).unwrap().unwrap();
+        assert!(detail.content.is_none());
+        assert_eq!(detail.image_path.as_deref(), Some("/tmp/img1.png"));
+    }
+
+    #[test]
+    fn missing_ids_return_none_and_false() {
+        let (_dir, conn) = setup();
+        assert!(get(&conn, 424242).unwrap().is_none());
+        assert!(!set_pinned(&conn, 424242, true).unwrap());
     }
 }
