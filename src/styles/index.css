@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #111827;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --hover: #f3f4f6;
+  --accent: #2563eb;
+  --accent-soft: #e8f0fe;
+}
+
+:root[data-theme="dark"] {
+  --bg: #111318;
+  --panel: #1a1d23;
+  --text: #e5e7eb;
+  --muted: #9ca3af;
+  --border: #2a2f38;
+  --hover: #232730;
+  --accent: #60a5fa;
+  --accent-soft: #1e293b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #111318;
+    --panel: #1a1d23;
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --border: #2a2f38;
+    --hover: #232730;
+    --accent: #60a5fa;
+    --accent-soft: #1e293b;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  overflow: hidden;
+}
