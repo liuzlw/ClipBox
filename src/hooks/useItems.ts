@@ -55,9 +55,7 @@ export function useItems({
         setError(String(reason));
       } finally {
         pending.current -= 1;
-        if (id === generation.current) {
-          setLoading(pending.current > 0);
-        }
+        setLoading(pending.current > 0);
       }
     },
     [debouncedQuery, kind, source, pinnedOnly, pageSize],

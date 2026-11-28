@@ -18,9 +18,10 @@ export function useSettings() {
 
   useEffect(() => {
     void reload();
-    const unSettings = listen<SettingsView>("settings://changed", (event) =>
-      setSettings(event.payload),
-    ).catch(() => null);
+    const unSettings = listen<SettingsView>("settings://changed", (event) => {
+      setSettings(event.payload);
+      setError(null);
+    }).catch(() => null);
     const unPaused = listen<{ paused: boolean }>("recording://paused", (event) =>
       setSettings((current) =>
         current ? { ...current, paused: event.payload.paused } : current,
