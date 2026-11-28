@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Copy, X } from "lucide-react";
 import { api } from "../../lib/ipc";
@@ -14,24 +14,81 @@ export function DetailOverlay({
   onClose: () => void;
   onToast: (message: string) => void;
 }) {
-  const [detail, setDetail] = useState<ItemDetail | null>(null);
+  const [detail, setDetail] = useState<ItemDetail | null | undefined>(undefined);
+  const [imageFailed, setImageFailed] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const onCloseRef = useRef(onClose);
 
   useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    setDetail(undefined);
+    setImageFailed(false);
+    let active = true;
     api
       .getItem(item.id)
-      .then(setDetail)
-      .catch((error) => onToast(String(error)));
+      .then((next) => {
+        if (active) setDetail(next);
+      })
+      .catch((error) => {
+        if (active) onToast(String(error));
+      });
+    return () => {
+      active = false;
+    };
   }, [item.id, onToast]);
+
+  useEffect(() => {
+    const previous =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeRef.current?.focus();
+
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusables = dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+      );
+      if (!focusables || focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      const inside = dialogRef.current?.contains(active) ?? false;
+      if (event.shiftKey && (!inside || active === first)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      previous?.focus();
+    };
+  }, []);
 
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-black/40 p-8"
-      onClick={onClose}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
       role="dialog"
       aria-modal="true"
       aria-label="条目详情"
     >
       <div
+        ref={dialogRef}
         className="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-[var(--panel)] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
@@ -43,6 +100,7 @@ export function DetailOverlay({
             </span>
           </div>
           <button
+            ref={closeRef}
             type="button"
             onClick={onClose}
             className="rounded p-1 text-[var(--muted)] hover:bg-[var(--hover)]"
@@ -53,17 +111,20 @@ export function DetailOverlay({
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto p-4">
-          {!detail ? (
+          {detail === undefined ? (
             <p className="text-sm text-[var(--muted)]">加载中…</p>
+          ) : detail === null ? (
+            <p className="text-sm text-[var(--muted)]">条目已删除或已被清理</p>
           ) : detail.kind === "text" ? (
             <pre className="whitespace-pre-wrap break-words font-sans text-sm">
               {detail.content}
             </pre>
-          ) : detail.imagePath ? (
+          ) : detail.imagePath && !imageFailed ? (
             <img
               src={convertFileSrc(detail.imagePath)}
-              alt=""
-              className="mx-auto max-h-[60vh] rounded object-contain"
+              alt="剪贴板图片"
+              onError={() => setImageFailed(true)}
+              className="mx-auto max-h-[60vh] max-w-full rounded object-contain"
             />
           ) : (
             <p className="text-sm text-red-500">图片文件已丢失</p>
@@ -77,13 +138,14 @@ export function DetailOverlay({
           </span>
           <button
             type="button"
+            disabled={!detail}
             onClick={() => {
               void api
                 .copyItem(item.id)
                 .then(() => onToast("已复制到剪贴板"))
                 .catch((error) => onToast(String(error)));
             }}
-            className="flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white hover:opacity-90"
+            className="flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Copy size={14} />
             复制

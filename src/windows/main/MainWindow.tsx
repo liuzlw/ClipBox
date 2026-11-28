@@ -163,6 +163,10 @@ export function MainWindow() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (detail) {
+        if (event.key === "Escape") setDetail(null);
+        return;
+      }
       const typing =
         event.target instanceof HTMLInputElement ||
         event.target instanceof HTMLTextAreaElement;
@@ -181,6 +185,7 @@ export function MainWindow() {
         !typing &&
         view === "history" &&
         !confirmClear &&
+        !detail &&
         selectedItem
       ) {
         event.preventDefault();
@@ -189,7 +194,7 @@ export function MainWindow() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedItem, deleteItem, view, confirmClear, openSettings]);
+  }, [selectedItem, deleteItem, view, confirmClear, openSettings, detail]);
 
   const actions: MenuAction[] = menu
     ? [
