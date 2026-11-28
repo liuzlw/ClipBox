@@ -7,6 +7,7 @@ pub mod paste;
 pub mod settings;
 pub mod state;
 pub mod storage;
+pub mod tray;
 pub mod window_mgr;
 
 pub fn now_ms() -> i64 {
