@@ -8,7 +8,7 @@ pub struct SourceInfo {
 
 #[cfg(windows)]
 pub fn foreground() -> Option<SourceInfo> {
-    use windows::Win32::Foundation::{BOOL, CloseHandle};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
@@ -35,7 +35,7 @@ pub fn foreground() -> Option<SourceInfo> {
             return Some(SourceInfo { app: None, title });
         }
 
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut path_buf = [0u16; 1024];
         let mut size = path_buf.len() as u32;
         let app = QueryFullProcessImageNameW(
