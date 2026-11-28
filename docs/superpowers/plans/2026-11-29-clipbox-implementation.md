@@ -1937,13 +1937,13 @@ pub fn windows_opt_out() -> bool {
         let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
         let include = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
 
-        if exclude != 0 && IsClipboardFormatAvailable(exclude).as_bool() {
+        if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
             return true;
         }
-        if viewer_ignore != 0 && IsClipboardFormatAvailable(viewer_ignore).as_bool() {
+        if viewer_ignore != 0 && IsClipboardFormatAvailable(viewer_ignore).is_ok() {
             return true;
         }
-        if include != 0 && IsClipboardFormatAvailable(include).as_bool() {
+        if include != 0 && IsClipboardFormatAvailable(include).is_ok() {
             if OpenClipboard(None).is_ok() {
                 let mut skip = false;
                 if let Ok(handle) = GetClipboardData(include) {
