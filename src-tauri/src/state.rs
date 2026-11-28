@@ -21,6 +21,7 @@ pub struct RuntimeState {
     pub ignore: VecDeque<(String, Instant)>,
     pub last_cleanup: Instant,
     pub prev_hwnd: isize,
+    pub panel_shown_at: Option<Instant>,
 }
 
 impl AppState {
@@ -36,6 +37,7 @@ impl AppState {
                     .checked_sub(Duration::from_secs(60))
                     .unwrap_or_else(Instant::now),
                 prev_hwnd: 0,
+                panel_shown_at: None,
             }),
         }
     }
@@ -89,6 +91,21 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .prev_hwnd
     }
+
+    pub fn mark_panel_shown(&self) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panel_shown_at = Some(Instant::now());
+    }
+
+    pub fn panel_just_shown(&self) -> bool {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panel_shown_at
+            .is_some_and(|shown_at| shown_at.elapsed() < Duration::from_millis(250))
+    }
 }
 
 #[cfg(test)]
@@ -137,5 +154,17 @@ mod tests {
         assert!(state.is_paused());
         state.set_prev_hwnd(42);
         assert_eq!(state.prev_hwnd(), 42);
+    }
+
+    #[test]
+    fn panel_just_shown_is_false_initially() {
+        assert!(!state().panel_just_shown());
+    }
+
+    #[test]
+    fn mark_panel_shown_makes_it_just_shown() {
+        let state = state();
+        state.mark_panel_shown();
+        assert!(state.panel_just_shown());
     }
 }

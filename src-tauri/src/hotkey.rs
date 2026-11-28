@@ -11,14 +11,16 @@ pub fn register_initial(app: &AppHandle, accelerator: &str) -> Result<(), String
 }
 
 pub fn apply(app: &AppHandle, old: &str, new: &str) -> Result<(), String> {
-    let _ = app.global_shortcut().unregister(old);
-    match app.global_shortcut().register(new) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            let _ = app.global_shortcut().register(old);
-            Err(error.to_string())
-        }
+    if old == new {
+        return Ok(());
     }
+    app.global_shortcut()
+        .register(new)
+        .map_err(|e| e.to_string())?;
+    if let Err(error) = app.global_shortcut().unregister(old) {
+        logging::line(&format!("failed to unregister old hotkey {old}: {error}"));
+    }
+    Ok(())
 }
 
 pub fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
