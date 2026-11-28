@@ -5,7 +5,15 @@ import { MainWindow } from "./windows/main/MainWindow";
 import { PanelWindow } from "./windows/panel/PanelWindow";
 import "./styles/index.css";
 
-const label = getCurrentWindow().label;
+function windowLabel(): string {
+  try {
+    return getCurrentWindow().label;
+  } catch {
+    return "main";
+  }
+}
+
+const label = windowLabel();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

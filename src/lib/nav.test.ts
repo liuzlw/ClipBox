@@ -7,6 +7,9 @@ describe("moveIndex", () => {
     expect(moveIndex(2, 3, 1)).toBe(0);
     expect(moveIndex(1, 3, 1)).toBe(2);
   });
+  it("handles deltas beyond one wrap", () => {
+    expect(moveIndex(0, 3, -4)).toBe(2);
+  });
   it("handles empty lists", () => {
     expect(moveIndex(5, 0, 1)).toBe(0);
   });
