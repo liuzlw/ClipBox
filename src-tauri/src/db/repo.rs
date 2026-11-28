@@ -1,6 +1,8 @@
 // 条目仓库（Task 5 实现）
 
-use super::model::{ItemDetail, ItemPage, ItemPreview, ListFilter, NewItem};
+use super::model::{
+    DeletedFiles, ItemDetail, ItemPage, ItemPreview, ListFilter, NewItem, SourceCount,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const PREVIEW_COLUMNS: &str = "id, kind, CASE WHEN kind='text' THEN COALESCE(substr(content,1,200),'') ELSE COALESCE(source_app,'图片') END, thumb_path, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at";
@@ -111,6 +113,69 @@ pub fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> rusqlite::Result<
         params![id, if pinned { 1i64 } else { 0i64 }],
     )?;
     Ok(changed > 0)
+}
+
+pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<Option<DeletedFiles>> {
+    let files = conn
+        .query_row(
+            "SELECT image_path, thumb_path FROM item WHERE id = ?1",
+            [id],
+            |row| {
+                Ok(DeletedFiles {
+                    image_path: row.get(0)?,
+                    thumb_path: row.get(1)?,
+                })
+            },
+        )
+        .optional()?;
+    if files.is_some() {
+        conn.execute("DELETE FROM item WHERE id = ?1", [id])?;
+    }
+    Ok(files)
+}
+
+pub fn clear(conn: &Connection) -> rusqlite::Result<Vec<DeletedFiles>> {
+    let files = {
+        let mut stmt = conn.prepare("SELECT image_path, thumb_path FROM item")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DeletedFiles {
+                image_path: row.get(0)?,
+                thumb_path: row.get(1)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    conn.execute("DELETE FROM item", [])?;
+    Ok(files)
+}
+
+pub fn sources(conn: &Connection) -> rusqlite::Result<Vec<SourceCount>> {
+    let mut stmt = conn.prepare(
+        "SELECT source_app, COUNT(*) FROM item
+         WHERE source_app IS NOT NULL AND source_app <> ''
+         GROUP BY source_app
+         ORDER BY COUNT(*) DESC, source_app ASC
+         LIMIT 20",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(SourceCount {
+            source: row.get(0)?,
+            count: row.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn counts(conn: &Connection) -> rusqlite::Result<(i64, i64, i64, i64)> {
+    conn.query_row(
+        "SELECT COUNT(*),
+                COALESCE(SUM(kind = 'text'), 0),
+                COALESCE(SUM(kind = 'image'), 0),
+                COALESCE(SUM(pinned = 1), 0)
+         FROM item",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
 }
 
 #[cfg(test)]
@@ -346,5 +411,48 @@ mod tests {
         let (_dir, conn) = setup();
         assert!(get(&conn, 424242).unwrap().is_none());
         assert!(!set_pinned(&conn, 424242, true).unwrap());
+    }
+
+    #[test]
+    fn delete_returns_files_and_removes_row() {
+        let (_dir, conn) = setup();
+        let id = upsert(&conn, &text_item("h1", "hello"), 1000).unwrap();
+        let files = delete(&conn, id).unwrap().unwrap();
+        assert!(files.image_path.is_none());
+        assert!(get(&conn, id).unwrap().is_none());
+        assert!(delete(&conn, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_returns_all_files() {
+        let (_dir, conn) = setup();
+        upsert(&conn, &text_item("h1", "a"), 1000).unwrap();
+        upsert(&conn, &text_item("h2", "b"), 2000).unwrap();
+        let files = clear(&conn).unwrap();
+        assert_eq!(files.len(), 2);
+        let page = list(&conn, &ListFilter::default(), 0, 10).unwrap();
+        assert_eq!(page.total, 0);
+    }
+
+    #[test]
+    fn sources_and_stats_count() {
+        let (_dir, conn) = setup();
+        let mut a = text_item("h1", "a");
+        a.source_app = Some("chrome.exe".into());
+        let mut b = text_item("h2", "b");
+        b.source_app = Some("chrome.exe".into());
+        let mut c = text_item("h3", "c");
+        c.source_app = Some("code.exe".into());
+        upsert(&conn, &a, 1000).unwrap();
+        upsert(&conn, &b, 2000).unwrap();
+        let id = upsert(&conn, &c, 3000).unwrap();
+        set_pinned(&conn, id, true).unwrap();
+
+        let sources = sources(&conn).unwrap();
+        assert_eq!(sources[0].source, "chrome.exe");
+        assert_eq!(sources[0].count, 2);
+
+        let (total, text_count, image_count, pinned_count) = counts(&conn).unwrap();
+        assert_eq!((total, text_count, image_count, pinned_count), (3, 3, 0, 1));
     }
 }
