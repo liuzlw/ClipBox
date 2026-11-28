@@ -127,19 +127,19 @@
 | 后端（本机服务层） | Rust（stable，edition 2021） |
 | 前端 | React 19 + TypeScript + Vite |
 | 样式 | Tailwind CSS + CSS 变量（浅色/深色） |
-| 状态 | zustand |
+| 状态 | React 内置状态 + 自定义 hooks |
 | 图标 | lucide-react |
 | 数据库 | SQLite（`rusqlite`，bundled） |
 | 构建 | npm + Cargo；Windows 由 GitHub Actions 构建 |
 
-Rust 关键依赖：`tauri 2`、`rusqlite`、`arboard`（读写文本/图片）、`clipboard-master`（剪贴板变化监听）、`image`（缩略图）、`sha2`、`enigo`（模拟按键）、`windows`（Win32：前景窗口、剪贴板隐私格式、焦点还原）、`serde`、`tauri-plugin-global-shortcut`、`tauri-plugin-autostart`、`tauri-plugin-single-instance`、`tauri-plugin-notification`、`tauri-plugin-store`。
+Rust 关键依赖：`tauri 2`、`rusqlite`、`arboard`（读写文本/图片）、`clipboard-master`（剪贴板变化监听）、`image`（缩略图）、`sha2`、`windows`（Win32：前景窗口、剪贴板隐私格式、焦点还原、`SendInput` 模拟按键）、`serde`、`tauri-plugin-global-shortcut`、`tauri-plugin-autostart`、`tauri-plugin-single-instance`、`tauri-plugin-notification`。macOS 开发环境的模拟粘贴使用系统 `osascript`。配置文件用 `serde_json` 直接读写。
 
 ### 4.2 架构图
 
 ```
 ┌──────────────── React 前端（两个窗口，同一份 SPA）────────────────┐
 │  热键面板 /panel            主窗口 /main（历史 + 设置）           │
-│  zustand 状态 · IPC 封装 · 键盘导航 · 事件订阅                    │
+│  React 状态 · IPC 封装 · 键盘导航 · 事件订阅                      │
 └───────────────────────────┬──────────────────────────────────────┘
                     Tauri IPC / 事件
 ┌───────────────────────────┴──────────────────────────────────────┐
@@ -149,7 +149,7 @@ Rust 关键依赖：`tauri 2`、`rusqlite`、`arboard`（读写文本/图片）�
 │  commands  IPC 边界：查询/收藏/删除/粘贴读写/设置                 │
 │  hotkey    全局热键 → 定位并弹出面板                              │
 │  tray      托盘图标与菜单                                         │
-│  paste     enigo 模拟 Ctrl+V、焦点还原、失败回退                  │
+│  paste     SendInput 模拟 Ctrl+V、焦点还原、失败回退             │
 │  windows   窗口定位（鼠标所在屏幕居中）、显示/隐藏/失焦           │
 └──────────────────────────────────────────────────────────────────┘
                 本地磁盘：SQLite + 图片文件，无任何网络请求
@@ -204,8 +204,8 @@ ClipBox/
 | `hotkey` | 注册/重注册全局热键；冲突通知 | `tauri-plugin-global-shortcut` |
 | `tray` | 托盘图标、菜单、暂停状态展示 | Tauri tray API |
 | `windows` | 面板定位与显示、主窗口显示、失焦隐藏 | Tauri window API |
-| `paste` | 写剪贴板、忽略回环、还原焦点、模拟 Ctrl+V | `arboard`、`enigo`、`windows` |
-| `settings` | config.json 读写与默认值合并 | `tauri-plugin-store` |
+| `paste` | 写剪贴板、忽略回环、还原焦点、模拟 Ctrl+V | `arboard`、`windows`（SendInput） |
+| `settings` | config.json 读写、默认值合并与校验 | `serde_json` |
 | `notify` | 粘贴失败、热键冲突、存储失败的通知（限频） | `tauri-plugin-notification` |
 
 **前端**
@@ -321,6 +321,9 @@ CREATE INDEX idx_item_source ON item(source_app);
 |---|---|---|
 | `items://changed` | `{ reason: "insert" \| "delete" \| "pin" \| "clear" }` | 列表数据变化后广播，两个窗口都订阅 |
 | `recording://paused` | `{ paused: bool }` | 暂停状态变化 |
+| `settings://changed` | `SettingsView` | 设置保存后广播，其他窗口同步 |
+| `panel://shown` | `null` | 面板每次显示时通知前端重置搜索与选中项 |
+| `nav://settings` | `null` | 托盘菜单要求主窗口打开设置页 |
 | `hotkey://conflict` | `{ accelerator: string }` | 热键注册失败 |
 | `storage://error` | `{ message }` | 磁盘写入失败等（前端可提示） |
 
@@ -387,7 +390,7 @@ type ItemDetail = ItemPreview & {
 3. 把该内容 hash 加入「忽略一次」集合，避免被记录流程回环捕获。
 4. 隐藏面板；若记住的原窗口仍存在，调用 `SetForegroundWindow` 还原焦点。
 5. 等待约 100ms（可配置区间 80–150ms，重试一次）。
-6. `autoPaste=true` 时用 `enigo` 发送 `Ctrl+V`。发送失败或检测到前台窗口仍是本应用时：
+6. `autoPaste=true` 时用 Win32 `SendInput` 发送 `Ctrl+V`（macOS 开发环境用 `osascript`）。发送失败或检测到前台窗口仍是本应用时：
    - 返回 `{ pasted: false, reason }`；
    - 系统通知「内容已复制，请手动按 Ctrl+V」。
 7. `autoPaste=false` 时只写剪贴板并关闭面板，返回 `{ pasted: true }`（视为成功）。
@@ -425,7 +428,7 @@ type ItemDetail = ItemPreview & {
 3. 打开/迁移数据库。
 4. 读取配置（缺失字段补默认值）。
 5. 应用主题、注册热键、创建托盘、启动剪贴板监听、执行一次清理。
-6. 若参数含 `--silent`，不显示窗口。否则：`config.json` 不存在视为首次启动，显示主窗口；非首次启动仅驻留托盘。
+6. 若参数含 `--silent`（开机自启时由 autostart 插件传入），不显示窗口；否则（用户手动启动）总是显示主窗口。
 
 ---
 
