@@ -30,8 +30,11 @@ struct Handler {
 
 impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) -> CallbackResult {
+        // Capture the foreground app before the settle delay: a password
+        // manager may hide itself and return focus elsewhere while we wait.
+        let source = clip::source::foreground();
         std::thread::sleep(Duration::from_millis(100));
-        if let Err(error) = process(&self.app) {
+        if let Err(error) = process(&self.app, source) {
             emit_storage_error(&self.app, &format!("记录失败: {error}"));
         }
         CallbackResult::Next
@@ -56,7 +59,7 @@ pub fn emit_storage_error(app: &AppHandle, message: &str) {
     let _ = app.emit("storage://error", serde_json::json!({ "message": message }));
 }
 
-fn process(app: &AppHandle) -> Result<(), String> {
+fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.is_paused() {
         return Ok(());
@@ -67,7 +70,6 @@ fn process(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let source = clip::source::foreground();
     if let Some(info) = &source {
         if clip::sensitive::is_blacklisted(info.app.as_deref(), &settings.blacklist) {
             return Ok(());
