@@ -1980,9 +1980,9 @@ pub struct SourceInfo {
 
 #[cfg(windows)]
 pub fn foreground() -> Option<SourceInfo> {
-    use windows::Win32::Foundation::{BOOL, CloseHandle};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
@@ -2000,15 +2000,15 @@ pub fn foreground() -> Option<SourceInfo> {
         let title = (title_len > 0).then(|| String::from_utf16_lossy(&title_buf[..title_len as usize]));
 
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
         if pid == 0 {
             return Some(SourceInfo { app: None, title });
         }
 
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut path_buf = [0u16; 1024];
         let mut size = path_buf.len() as u32;
-        let app = QueryFullProcessImageNameW(process, 0, PWSTR(path_buf.as_mut_ptr()), &mut size)
+        let app = QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), PWSTR(path_buf.as_mut_ptr()), &mut size)
             .ok()
             .map(|_| {
                 let path = String::from_utf16_lossy(&path_buf[..size as usize]);
