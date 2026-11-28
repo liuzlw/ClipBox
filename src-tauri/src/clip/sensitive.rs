@@ -2,10 +2,9 @@ pub fn is_blacklisted(app: Option<&str>, blacklist: &[String]) -> bool {
     let Some(app) = app else {
         return false;
     };
-    let app = app.to_ascii_lowercase();
     blacklist
         .iter()
-        .any(|entry| entry.trim().eq_ignore_ascii_case(&app))
+        .any(|entry| entry.trim().eq_ignore_ascii_case(app))
 }
 
 #[cfg(windows)]
@@ -15,9 +14,13 @@ pub fn windows_opt_out() -> bool {
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::core::w;
 
+    // SAFETY: These clipboard calls run on the single monitor thread. Every
+    // successful OpenClipboard is balanced by CloseClipboard before returning,
+    // and every successful GlobalLock is released with GlobalUnlock while the
+    // clipboard stays open, so the locked contents cannot change underneath us.
     unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
@@ -30,18 +33,27 @@ pub fn windows_opt_out() -> bool {
             return true;
         }
         if include != 0 && IsClipboardFormatAvailable(include).is_ok() {
-            if OpenClipboard(None).is_ok() {
-                let mut skip = false;
-                if let Ok(handle) = GetClipboardData(include) {
-                    let pointer = GlobalLock(HGLOBAL(handle.0));
+            // Fail closed: if the clipboard is locked we cannot read the
+            // opt-out flag, so treat the content as sensitive.
+            if OpenClipboard(None).is_err() {
+                return true;
+            }
+            let mut skip = true;
+            if let Ok(handle) = GetClipboardData(include) {
+                let mem = HGLOBAL(handle.0);
+                if GlobalSize(mem) >= std::mem::size_of::<u32>() {
+                    let pointer = GlobalLock(mem);
                     if !pointer.is_null() {
+                        // SAFETY: GlobalSize confirmed the payload is at least
+                        // u32-sized and GlobalLock returned a valid non-null
+                        // pointer that stays locked until GlobalUnlock below.
                         skip = *(pointer as *const u32) == 0;
-                        let _ = GlobalUnlock(HGLOBAL(handle.0));
+                        let _ = GlobalUnlock(mem);
                     }
                 }
-                let _ = CloseClipboard();
-                return skip;
             }
+            let _ = CloseClipboard();
+            return skip;
         }
     }
     false
@@ -63,5 +75,12 @@ mod tests {
         assert!(is_blacklisted(Some("Bitwarden.exe"), &list));
         assert!(!is_blacklisted(Some("chrome.exe"), &list));
         assert!(!is_blacklisted(None, &list));
+    }
+
+    #[test]
+    fn blacklist_rejects_empty_and_substrings() {
+        assert!(!is_blacklisted(Some("1password.exe"), &[]));
+        let list = vec!["1password.exe".to_string()];
+        assert!(!is_blacklisted(Some("not1password.exe"), &list));
     }
 }

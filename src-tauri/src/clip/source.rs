@@ -35,8 +35,10 @@ pub fn foreground() -> Option<SourceInfo> {
             return Some(SourceInfo { app: None, title });
         }
 
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut path_buf = [0u16; 1024];
+        let Some(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() else {
+            return Some(SourceInfo { app: None, title });
+        };
+        let mut path_buf = [0u16; 32768];
         let mut size = path_buf.len() as u32;
         let app = QueryFullProcessImageNameW(
             process,
