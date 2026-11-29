@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --text: #111827;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --hover: #f3f4f6;
+  --accent: #2563eb;
+  --accent-soft: #e8f0fe;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #111318;
+  --panel: #1a1d23;
+  --text: #e5e7eb;
+  --muted: #9ca3af;
+  --border: #2a2f38;
+  --hover: #232730;
+  --accent: #60a5fa;
+  --accent-soft: #1e293b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #111318;
+    --panel: #1a1d23;
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --border: #2a2f38;
+    --hover: #232730;
+    --accent: #60a5fa;
+    --accent-soft: #1e293b;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  overflow: hidden;
+}
+
+:root[data-theme="dark"] .bg-amber-100 { background-color: rgba(251, 191, 36, 0.15); }
+:root[data-theme="dark"] .text-amber-700 { color: #fbbf24; }
+:root[data-theme="dark"] .bg-red-50 { background-color: rgba(239, 68, 68, 0.12); }
+:root[data-theme="dark"] .border-red-200 { border-color: rgba(239, 68, 68, 0.35); }
+:root[data-theme="dark"] .hover\:bg-red-50:hover { background-color: rgba(239, 68, 68, 0.12); }
+:root[data-theme="dark"] .text-red-500 { color: #f87171; }
+:root[data-theme="dark"] .text-red-600 { color: #f87171; }

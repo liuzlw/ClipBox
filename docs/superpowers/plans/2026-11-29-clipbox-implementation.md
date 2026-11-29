@@ -1694,7 +1694,9 @@ mod tests {
         assert!(dir.path().join(&thumb_rel).exists());
 
         let thumb = image::open(dir.path().join(&thumb_rel)).unwrap();
-        assert!(thumb.width() <= 256 && thumb.height() <= 256);
+        let ratio = thumb.width() as f64 / thumb.height() as f64;
+        assert!((ratio - 2.0).abs() < 0.01);
+        assert!(thumb.width().max(thumb.height()) <= 256);
 
         let (width, height, bytes) = load_rgba(dir.path(), &image_rel).unwrap();
         assert_eq!((width, height), (8, 4));
@@ -1747,7 +1749,7 @@ pub fn save_image(
         .save(images.join(&image_name))
         .map_err(|e| format!("保存图片失败: {e}"))?;
 
-    let thumb = image::imageops::thumbnail(&image, 256, 256);
+    let thumb = image::DynamicImage::ImageRgba8(image).thumbnail(256, 256);
     let thumb_name = format!("{hash}.png");
     thumb
         .save(thumbs.join(&thumb_name))
@@ -1825,7 +1827,7 @@ mod tests {
     fn hashes_text_to_known_sha256() {
         assert_eq!(
             hash_text("hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+            "cc5a6375c61784ef72b5f14b9850f99bc2dea70d27a8ed1dea38894206fc27d5"
         );
     }
 
@@ -1833,7 +1835,11 @@ mod tests {
     fn image_hash_depends_on_pixels_and_size() {
         let pixels = vec![0u8; 4 * 2 * 2];
         assert_eq!(hash_image(2, 2, &pixels), hash_image(2, 2, &pixels));
-        assert_ne!(hash_image(2, 2, &pixels), hash_image(2, 1, &pixels[..8]));
+        let same_len = vec![0u8; 4 * 2 * 6];
+        assert_ne!(
+            hash_image(2, 6, &same_len),
+            hash_image(3, 4, &same_len)
+        );
         let mut changed = pixels.clone();
         changed[0] = 255;
         assert_ne!(hash_image(2, 2, &pixels), hash_image(2, 2, &changed));
@@ -1886,12 +1892,14 @@ use sha2::{Digest, Sha256};
 
 pub fn hash_text(text: &str) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"clipbox:text\0");
     hasher.update(text.as_bytes());
     hex(hasher.finalize())
 }
 
 pub fn hash_image(width: u32, height: u32, rgba: &[u8]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"clipbox:image\0");
     hasher.update(width.to_le_bytes());
     hasher.update(height.to_le_bytes());
     hasher.update(rgba);
@@ -1899,11 +1907,13 @@ pub fn hash_image(width: u32, height: u32, rgba: &[u8]) -> String {
 }
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
-    bytes
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    use std::fmt::Write;
+    let bytes = bytes.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 ```
 
@@ -1914,10 +1924,9 @@ pub fn is_blacklisted(app: Option<&str>, blacklist: &[String]) -> bool {
     let Some(app) = app else {
         return false;
     };
-    let app = app.to_ascii_lowercase();
     blacklist
         .iter()
-        .any(|entry| entry.trim().eq_ignore_ascii_case(&app))
+        .any(|entry| entry.trim().eq_ignore_ascii_case(app))
 }
 
 #[cfg(windows)]
@@ -1927,33 +1936,46 @@ pub fn windows_opt_out() -> bool {
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
         RegisterClipboardFormatW,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::core::w;
 
+    // SAFETY: These clipboard calls run on the single monitor thread. Every
+    // successful OpenClipboard is balanced by CloseClipboard before returning,
+    // and every successful GlobalLock is released with GlobalUnlock while the
+    // clipboard stays open, so the locked contents cannot change underneath us.
     unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         let viewer_ignore = RegisterClipboardFormatW(w!("Clipboard Viewer Ignore"));
         let include = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
 
-        if exclude != 0 && IsClipboardFormatAvailable(exclude).as_bool() {
+        if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
             return true;
         }
-        if viewer_ignore != 0 && IsClipboardFormatAvailable(viewer_ignore).as_bool() {
+        if viewer_ignore != 0 && IsClipboardFormatAvailable(viewer_ignore).is_ok() {
             return true;
         }
-        if include != 0 && IsClipboardFormatAvailable(include).as_bool() {
-            if OpenClipboard(None).is_ok() {
-                let mut skip = false;
-                if let Ok(handle) = GetClipboardData(include) {
-                    let pointer = GlobalLock(HGLOBAL(handle.0));
+        if include != 0 && IsClipboardFormatAvailable(include).is_ok() {
+            // Fail closed: if the clipboard is locked we cannot read the
+            // opt-out flag, so treat the content as sensitive.
+            if OpenClipboard(None).is_err() {
+                return true;
+            }
+            let mut skip = true;
+            if let Ok(handle) = GetClipboardData(include) {
+                let mem = HGLOBAL(handle.0);
+                if GlobalSize(mem) >= std::mem::size_of::<u32>() {
+                    let pointer = GlobalLock(mem);
                     if !pointer.is_null() {
+                        // SAFETY: GlobalSize confirmed the payload is at least
+                        // u32-sized and GlobalLock returned a valid non-null
+                        // pointer that stays locked until GlobalUnlock below.
                         skip = *(pointer as *const u32) == 0;
-                        let _ = GlobalUnlock(HGLOBAL(handle.0));
+                        let _ = GlobalUnlock(mem);
                     }
                 }
-                let _ = CloseClipboard();
-                return skip;
             }
+            let _ = CloseClipboard();
+            return skip;
         }
     }
     false
@@ -1978,9 +2000,9 @@ pub struct SourceInfo {
 
 #[cfg(windows)]
 pub fn foreground() -> Option<SourceInfo> {
-    use windows::Win32::Foundation::{BOOL, CloseHandle};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
@@ -1998,15 +2020,17 @@ pub fn foreground() -> Option<SourceInfo> {
         let title = (title_len > 0).then(|| String::from_utf16_lossy(&title_buf[..title_len as usize]));
 
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
         if pid == 0 {
             return Some(SourceInfo { app: None, title });
         }
 
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pid).ok()?;
-        let mut path_buf = [0u16; 1024];
+        let Some(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok() else {
+            return Some(SourceInfo { app: None, title });
+        };
+        let mut path_buf = [0u16; 32768];
         let mut size = path_buf.len() as u32;
-        let app = QueryFullProcessImageNameW(process, 0, PWSTR(path_buf.as_mut_ptr()), &mut size)
+        let app = QueryFullProcessImageNameW(process, PROCESS_NAME_FORMAT(0), PWSTR(path_buf.as_mut_ptr()), &mut size)
             .ok()
             .map(|_| {
                 let path = String::from_utf16_lossy(&path_buf[..size as usize]);
@@ -5489,3 +5513,22 @@ git commit -m "chore: add windows CI workflow and README"
 - 后端路径映射：数据库存相对路径，IPC 返回绝对路径；前端统一经 `convertFileSrc` 展示。
 
 
+
+---
+
+## 实现期间的关键修订
+
+计划中的示例代码是执行起点；实现过程中经两阶段审查做了以下修正，均已在代码与测试中落实：
+
+- **缩略图**：改用 `DynamicImage::thumbnail(256,256)`，保持宽高比（`imageops::thumbnail` 会拉伸到精确尺寸）。
+- **hash 域分隔**：文本/图片 hash 分别加 `clipbox:text\0` / `clipbox:image\0` 前缀，避免跨类型碰撞；图片 hash 包含宽高。
+- **隐私检查**：Windows `CanIncludeInClipboardHistory` 读取失败时 fail-closed；读取底层缓冲前检查 `GlobalSize`；黑名单大小写不敏感、整串匹配。
+- **数据库**：迁移包在事务内并使用 `IF NOT EXISTS`；仅在 SQLite 明确报告 corrupt/not-a-database 时备份重建，其他错误原样上报；备份名冲突时加时间戳。
+- **监听管线**：前景应用在回调入口、100ms 稳定延迟之前采集；自有写入去重改为 2 秒 TTL 队列；图片先在 DB 锁内检查 hash 是否存在，再保存/插入，插入失败只清理本次新建文件；清理在单个事务内完成，并在持锁期间删除文件；清理删除后广播 `items://changed`，失败广播 `storage://error`。
+- **粘贴**：拆分为 `prepare`（校验 + hash）→ 登记忽略 → `write`；仅在确认原窗口句柄且焦点还原成功后才注入 Ctrl+V；修饰键按下时不注入；macOS 开发环境只复制不自动粘贴。
+- **设置更新**：串行化并先保存；热键注册失败回滚磁盘、记录 `hotkeyConflict` 并广播事件；开机自启失败回滚该字段；启动时对账自启状态。
+- **清除全部数据**：写 `purge.flag` 后重启，在新进程打开数据库之前删除 `clipboard.db*`（含 WAL/SHM/.bak）、图片、缩略图、日志与配置；删除失败保留标记以便下次重试。
+- **窗口**：主窗口关闭改为隐藏到托盘；面板居中按目标显示器 DPI 归一化并做物理坐标命中测试；显示后 250ms 内忽略失焦事件，避免显示/隐藏竞态。
+- **前端**：`useSettings` 返回 `{ settings, error, reload }`；`useItems` 使用 generation/pending 防乱序与重复分页；面板选中项按 id 维护并处理 IME 组合输入、按键重复与并发动作；主窗口删除仅针对当前可见选中项；右键菜单做视口夹取；弹窗具备焦点陷阱/ARIA；深色模式补齐 hover/危险色变量。
+- **托盘**：V1 不叠加暂停图标角标，改用提示文字 + 菜单勾选（已同步设计文档）。
+- **资源协议**：asset scope 仅放行 `$APPDATA/images/**` 与 `$APPDATA/thumbs/**`。
