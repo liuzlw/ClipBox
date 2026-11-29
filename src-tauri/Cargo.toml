@@ -3,6 +3,7 @@ name = "clipbox"
 version = "0.1.0"
 description = "ClipBox — 本地剪贴板历史工具"
 authors = ["ClipBox"]
+license = "MIT"
 edition = "2024"
 
 [lib]

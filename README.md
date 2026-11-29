@@ -24,26 +24,26 @@ Windows 本地剪贴板历史工具：自动记录复制的文本和图片，按
 
 ## 安装
 
-1. 从 Releases 下载 `ClipBox_x.y.z_x64-setup.exe`。
+1. 从 Releases 下载 `ClipBox_x.y.z_x64-setup.exe`（`x.y.z` 为实际版本号，例如 `0.1.0`）。
 2. 系统要求：Windows 10 1809+ 或 Windows 11，x64。
 3. 采用当前用户安装（per-user），无需管理员权限。
 4. 当前安装包未做代码签名，Windows SmartScreen 可能出现提示，点击「更多信息 → 仍要运行」即可继续。
 
 ### 校验安装包
 
-在下载目录打开 PowerShell，计算安装包的 SHA256：
+下面示例中的 `x.y.z` 请替换为实际版本号。在下载目录打开 PowerShell，计算安装包的 SHA256：
 
 ```powershell
-Get-FileHash .\ClipBox_0.1.0_x64-setup.exe -Algorithm SHA256
+(Get-FileHash .\ClipBox_x.y.z_x64-setup.exe -Algorithm SHA256).Hash.ToLower()
 ```
 
 或使用 `certutil`：
 
 ```powershell
-certutil -hashfile .\ClipBox_0.1.0_x64-setup.exe SHA256
+certutil -hashfile .\ClipBox_x.y.z_x64-setup.exe SHA256
 ```
 
-将得到的小写哈希与同一 Release 中 `SHA256SUMS.txt` 对应行比较。校验和来自同一个 GitHub Release，只能用于验证文件完整性（是否损坏或被篡改），不能证明发布者身份——当前安装包未签名。
+将结果与同一 Release 中 `SHA256SUMS.txt` 的对应行比较。`SHA256SUMS.txt` 使用小写十六进制；`certutil` 输出为大写，比较时不区分大小写即可。校验和来自同一个 GitHub Release，只能用于验证文件完整性（是否损坏或被篡改），不能证明发布者身份——当前安装包未签名。
 
 ## 卸载
 
