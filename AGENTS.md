@@ -46,7 +46,7 @@ Windows 专属代码无法在 macOS 上完整交叉编译（`libsqlite3-sys` 需
 
 ## 关键不变量
 
-- **记录管线**：回调入口先取前景应用（再睡 100ms 等剪贴板稳定）；先敏感检查；文本优先，文本为空才读图片；文本 ≤1MB、图片 ≤ 配置上限且 ≤8192px；hash 带域前缀（`clipbox:text\0` / `clipbox:image\0`）；自有写入按 hash + 2 秒 TTL 忽略；图片在 DB 锁内先查 `exists` 再落盘/插入，插入失败只清理本次新建文件；清理在单事务内完成并持锁删文件。
+- **记录管线**：回调入口先取前景应用（再睡 100ms 等剪贴板稳定）；先敏感检查；文本优先，文本为空才读图片；文本 ≤1MB、图片编码后 PNG ≤ 配置上限且 ≤8192px；hash 带域前缀（`clipbox:text\0` / `clipbox:image\0`）；自有写入按 hash + 2 秒 TTL 忽略；图片在 DB 锁内先查 `exists` 再落盘/插入，插入失败只清理本次新建文件；清理在单事务内完成并持锁删文件。
 - **粘贴**：`prepare` 计算 hash 与校验 → `remember_own_write` → `write`；只有存在原窗口句柄、`SetForegroundWindow` 成功且回读前台窗口一致时才 `SendInput`；修饰键按下时拒绝；失败保留剪贴板并通知手动粘贴。macOS 开发环境不自动粘贴。
 - **路径**：数据库存相对路径；IPC 返回基于应用数据目录的绝对路径；前端用 `convertFileSrc`；asset scope 仅 `images/**`、`thumbs/**`。
 - **设置更新**：`settings_update` 互斥串行；先原子保存；热键先注册新再注销旧，失败回滚磁盘并记录 `hotkeyConflict`；开机自启失败回滚字段；成功清空冲突。
