@@ -1,3 +1,4 @@
+pub mod caret;
 pub mod clip;
 pub mod commands;
 pub mod db;
