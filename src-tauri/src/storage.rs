@@ -2,36 +2,50 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::logging;
 
-pub fn save_image(
-    data_dir: &Path,
-    hash: &str,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-) -> Result<(String, String), String> {
-    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("无效的图片 hash".to_string());
+/// Encodes raw RGBA pixels as PNG in memory so callers can apply size limits
+/// to the bytes that will actually be stored.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let image = rgba_image(width, height, rgba)?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| format!("编码图片失败: {e}"))?;
+    Ok(out.into_inner())
+}
+
+fn rgba_image(width: u32, height: u32, rgba: &[u8]) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("图片尺寸无效".to_string());
     }
     let expected_len = width as usize * height as usize * 4;
     if rgba.len() != expected_len {
         return Err("图片数据长度不匹配".to_string());
     }
-    if width == 0 || height == 0 {
-        return Err("图片尺寸无效".to_string());
-    }
+    image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "图片数据无效".to_string())
+}
+
+/// Writes an already encoded PNG for the original image and derives the
+/// thumbnail from the raw pixels, avoiding a second PNG encode.
+pub fn save_encoded_image(
+    data_dir: &Path,
+    hash: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    png: &[u8],
+) -> Result<(String, String), String> {
+    validate_hash(hash)?;
+    let image = rgba_image(width, height, rgba)?;
 
     let images = data_dir.join("images");
     let thumbs = data_dir.join("thumbs");
     std::fs::create_dir_all(&images).map_err(|e| format!("创建图片目录失败: {e}"))?;
     std::fs::create_dir_all(&thumbs).map_err(|e| format!("创建缩略图目录失败: {e}"))?;
 
-    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| "图片数据无效".to_string())?;
     let image_name = format!("{hash}.png");
     let image_path = images.join(&image_name);
-    image
-        .save(&image_path)
-        .map_err(|e| format!("保存图片失败: {e}"))?;
+    std::fs::write(&image_path, png).map_err(|e| format!("保存图片失败: {e}"))?;
 
     let thumb = image::DynamicImage::ImageRgba8(image).thumbnail(256, 256);
     let thumb_name = format!("{hash}.png");
@@ -44,6 +58,26 @@ pub fn save_image(
         format!("images/{image_name}"),
         format!("thumbs/{thumb_name}"),
     ))
+}
+
+fn validate_hash(hash: &str) -> Result<(), String> {
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        Err("无效的图片 hash".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn save_image(
+    data_dir: &Path,
+    hash: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(String, String), String> {
+    validate_hash(hash)?;
+    let png = encode_png(width, height, rgba)?;
+    save_encoded_image(data_dir, hash, width, height, rgba, &png)
 }
 
 fn safe_join(data_dir: &Path, relative: &str) -> Option<PathBuf> {
@@ -135,6 +169,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         save_image(dir.path(), "ab", 2, 2, &[9u8; 16]).unwrap();
         assert!(disk_usage(dir.path()) > 0);
+    }
+
+    #[test]
+    fn encode_png_roundtrips_pixels() {
+        let mut rgba = vec![0u8; 2 * 2 * 4];
+        rgba[..4].copy_from_slice(&[255, 0, 0, 255]);
+        rgba[4..8].copy_from_slice(&[0, 255, 0, 128]);
+
+        let png = encode_png(2, 2, &rgba).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.into_raw(), rgba);
+    }
+
+    #[test]
+    fn encode_png_rejects_invalid_buffers() {
+        assert!(encode_png(4, 4, &[0u8; 10]).is_err());
+        assert!(encode_png(0, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn save_encoded_image_writes_exact_png_and_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let rgba = vec![255u8; 4 * 4 * 4];
+        let png = encode_png(4, 4, &rgba).unwrap();
+
+        let (image_rel, thumb_rel) =
+            save_encoded_image(dir.path(), "abc123", 4, 4, &rgba, &png).unwrap();
+
+        assert_eq!(std::fs::read(dir.path().join(&image_rel)).unwrap(), png);
+        assert!(dir.path().join(&thumb_rel).exists());
     }
 
     #[test]

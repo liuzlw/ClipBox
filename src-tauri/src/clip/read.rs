@@ -14,7 +14,7 @@ pub struct Payload {
     pub hash: String,
 }
 
-pub fn read(max_image_mb: u64, max_text_bytes: usize) -> Result<Option<Payload>, String> {
+pub fn read(max_text_bytes: usize) -> Result<Option<Payload>, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
 
     if let Ok(text) = clipboard.get_text() {
@@ -38,9 +38,6 @@ pub fn read(max_image_mb: u64, max_text_bytes: usize) -> Result<Option<Payload>,
             return Ok(None);
         };
         if width > 8192 || height > 8192 {
-            return Ok(None);
-        }
-        if image.bytes.len() as u64 > max_image_mb.saturating_mul(1024 * 1024) {
             return Ok(None);
         }
         let rgba = image.bytes.to_vec();
