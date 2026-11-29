@@ -59,6 +59,27 @@ pub fn emit_storage_error(app: &AppHandle, message: &str) {
     let _ = app.emit("storage://error", serde_json::json!({ "message": message }));
 }
 
+/// Encodes the image once so the configured limit is applied to the PNG bytes
+/// that will actually be stored, not to the much larger raw RGBA buffer.
+fn prepare_image_png(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_image_mb: u64,
+) -> Result<Option<Vec<u8>>, String> {
+    let png = storage::encode_png(width, height, rgba)?;
+    let limit = max_image_mb.saturating_mul(1024 * 1024);
+    if png.len() as u64 > limit {
+        logging::line(&format!(
+            "image skipped: encoded PNG is {} bytes, over the {} MB limit",
+            png.len(),
+            max_image_mb
+        ));
+        return Ok(None);
+    }
+    Ok(Some(png))
+}
+
 fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.is_paused() {
@@ -76,20 +97,36 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         }
     }
 
-    let Some(payload) = clip::read::read(settings.max_image_mb, 1024 * 1024)? else {
+    let Some(payload) = clip::read::read(1024 * 1024)? else {
         return Ok(());
     };
     if state.take_ignore(&payload.hash) {
         return Ok(());
     }
 
-    let (width, height, size_bytes) = match &payload.content {
-        Content::Text(text) => (None, None, Some(text.len() as i64)),
+    // Encode once up front so the size limit applies to the stored PNG rather
+    // than to the raw RGBA buffer (a 1080p+ screenshot is easily >10 MB raw).
+    let image_png = match &payload.content {
+        Content::Text(_) => None,
         Content::Image {
             width,
             height,
             rgba,
-        } => (Some(*width), Some(*height), Some(rgba.len() as i64)),
+        } => {
+            let Some(png) = prepare_image_png(*width, *height, rgba, settings.max_image_mb)? else {
+                return Ok(());
+            };
+            Some(png)
+        }
+    };
+
+    let (width, height, size_bytes) = match &payload.content {
+        Content::Text(text) => (None, None, Some(text.len() as i64)),
+        Content::Image { width, height, .. } => (
+            Some(*width),
+            Some(*height),
+            image_png.as_ref().map(|png| png.len() as i64),
+        ),
     };
 
     let (source_app, source_title) = match source {
@@ -122,17 +159,26 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
-        if let Content::Image {
-            width,
-            height,
-            rgba,
-        } = &payload.content
+        if let (
+            Content::Image {
+                width,
+                height,
+                rgba,
+            },
+            Some(png),
+        ) = (&payload.content, image_png.as_ref())
         {
             // Only write files for a hash we have not stored yet. Re-copying
             // an existing item must not overwrite or later remove its files.
             if !db::repo::exists(&connection, &new_item.hash).map_err(|e| e.to_string())? {
-                let (image_path, thumb_path) =
-                    storage::save_image(&state.data_dir, &new_item.hash, *width, *height, rgba)?;
+                let (image_path, thumb_path) = storage::save_encoded_image(
+                    &state.data_dir,
+                    &new_item.hash,
+                    *width,
+                    *height,
+                    rgba,
+                    png,
+                )?;
                 created.push(image_path.clone());
                 created.push(thumb_path.clone());
                 new_item.image_path = Some(image_path);
@@ -199,5 +245,43 @@ pub fn run_cleanup(app: &AppHandle, settings: &Settings) {
     };
     if removed {
         let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_sized_image_passes_default_limit() {
+        // 1920x1440 RGBA is ~11 MB, which used to exceed the 10 MB limit even
+        // though the encoded PNG is only a few KB.
+        let (width, height) = (1920u32, 1440u32);
+        let rgba = vec![0u8; (width * height * 4) as usize];
+        assert!((rgba.len() as u64) > 10 * 1024 * 1024);
+
+        let png = prepare_image_png(width, height, &rgba, 10).unwrap();
+
+        assert!(png.is_some(), "screenshot-sized images must be recorded");
+        assert!((png.unwrap().len() as u64) < 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn image_whose_png_exceeds_limit_is_skipped() {
+        // High-entropy pixels so PNG cannot compress below the 1 MB limit.
+        let (width, height) = (1000u32, 1000u32);
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        let mut state = 0x1234_5678u32;
+        for byte in &mut rgba {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+
+        let png = prepare_image_png(width, height, &rgba, 1).unwrap();
+
+        assert!(
+            png.is_none(),
+            "PNG over the configured limit must be skipped"
+        );
     }
 }
