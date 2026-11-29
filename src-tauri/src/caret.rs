@@ -1,14 +1,24 @@
-use tauri::PhysicalPosition;
+/// A screen-space text anchor. `top`/`bottom` describe the caret or focused
+/// element's vertical extent so the panel can be placed below `bottom` or
+/// flipped above `top` without covering the current line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusAnchor {
+    pub x: i32,
+    pub top: i32,
+    pub bottom: i32,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Returns a screen-space anchor at the current text caret (Windows), else at
-/// the focused UI element's bottom-left (UI Automation), else None.
-pub fn focus_anchor() -> Option<PhysicalPosition<i32>> {
+/// the focused UI element (UI Automation), else None.
+pub fn focus_anchor() -> Option<FocusAnchor> {
     #[cfg(windows)]
     {
-        if let Some(point) = windows_caret_point() {
-            return Some(point);
+        if let Some(anchor) = windows_caret_anchor() {
+            return Some(anchor);
         }
-        return uia_focus_point();
+        return uia_focus_anchor();
     }
     #[cfg(not(windows))]
     {
@@ -17,7 +27,7 @@ pub fn focus_anchor() -> Option<PhysicalPosition<i32>> {
 }
 
 #[cfg(windows)]
-fn windows_caret_point() -> Option<PhysicalPosition<i32>> {
+fn windows_caret_anchor() -> Option<FocusAnchor> {
     use windows::Win32::Foundation::POINT;
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -41,6 +51,10 @@ fn windows_caret_point() -> Option<PhysicalPosition<i32>> {
         if GetGUIThreadInfo(thread_id, &mut info).is_err() || info.hwndCaret.0.is_null() {
             return None;
         }
+        let caret_height = info.rcCaret.bottom - info.rcCaret.top;
+        if caret_height <= 0 {
+            return None;
+        }
         let mut point = POINT {
             x: info.rcCaret.left,
             y: info.rcCaret.bottom,
@@ -51,40 +65,75 @@ fn windows_caret_point() -> Option<PhysicalPosition<i32>> {
         if point.x == 0 && point.y == 0 {
             return None;
         }
-        Some(PhysicalPosition::new(point.x, point.y))
+        Some(FocusAnchor {
+            x: point.x,
+            top: point.y - caret_height,
+            bottom: point.y,
+            width: (info.rcCaret.right - info.rcCaret.left).max(1) as u32,
+            height: caret_height as u32,
+        })
     }
 }
 
 #[cfg(windows)]
-fn uia_focus_point() -> Option<PhysicalPosition<i32>> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(uia_query());
+type UiaRequest = std::sync::mpsc::Sender<Option<FocusAnchor>>;
+
+/// Sends a query to the process-lifetime UI Automation worker and waits up to
+/// 300 ms for a reply.
+#[cfg(windows)]
+fn uia_focus_anchor() -> Option<FocusAnchor> {
+    use std::sync::OnceLock;
+    use std::sync::mpsc;
+
+    static WORKER: OnceLock<mpsc::Sender<UiaRequest>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<UiaRequest>();
+        std::thread::spawn(move || uia_worker(receiver));
+        sender
     });
-    receiver
+    let (reply_sender, reply_receiver) = mpsc::channel();
+    if worker.send(reply_sender).is_err() {
+        return None;
+    }
+    reply_receiver
         .recv_timeout(std::time::Duration::from_millis(300))
         .ok()
         .flatten()
 }
 
+/// One COM thread owns the `IUIAutomation` instance for the process lifetime.
+/// A hung provider only stalls this worker; callers still time out and no
+/// per-call threads accumulate.
 #[cfg(windows)]
-fn uia_query() -> Option<PhysicalPosition<i32>> {
+fn uia_worker(receiver: std::sync::mpsc::Receiver<UiaRequest>) {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     };
     use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
     use windows::core::IUnknown;
 
-    // SAFETY: COM is initialized on this worker thread and UIA objects stay on it.
-    unsafe {
+    // SAFETY: COM is initialized once on this process-lifetime worker thread and
+    // all UIA objects created below stay on it.
+    let automation: Option<IUIAutomation> = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()?;
-        let element = automation.GetFocusedElement().ok()?;
-        let rect = element.CurrentBoundingRectangle().ok()?;
-        if rect.right <= rect.left || rect.bottom <= rect.top {
-            return None;
-        }
-        Some(PhysicalPosition::new(rect.left, rect.bottom))
+        CoCreateInstance(&CUIAutomation, None::<&IUnknown>, CLSCTX_INPROC_SERVER).ok()
+    };
+    while let Ok(reply) = receiver.recv() {
+        // SAFETY: the automation object is only used from this worker thread.
+        let anchor = automation.as_ref().and_then(|automation| unsafe {
+            let element = automation.GetFocusedElement().ok()?;
+            let rect = element.CurrentBoundingRectangle().ok()?;
+            if rect.right <= rect.left || rect.bottom <= rect.top {
+                return None;
+            }
+            Some(FocusAnchor {
+                x: rect.left,
+                top: rect.top,
+                bottom: rect.bottom,
+                width: (rect.right - rect.left).max(1) as u32,
+                height: (rect.bottom - rect.top).max(1) as u32,
+            })
+        });
+        let _ = reply.send(anchor);
     }
 }

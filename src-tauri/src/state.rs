@@ -23,6 +23,7 @@ pub struct RuntimeState {
     pub last_cleanup: Instant,
     pub prev_hwnd: isize,
     pub panel_shown_at: Option<Instant>,
+    pub panel_show_pending: bool,
     pub hotkey_conflict: Option<String>,
 }
 
@@ -41,6 +42,7 @@ impl AppState {
                     .unwrap_or_else(Instant::now),
                 prev_hwnd: 0,
                 panel_shown_at: None,
+                panel_show_pending: false,
                 hotkey_conflict: None,
             }),
         }
@@ -132,6 +134,25 @@ impl AppState {
             .panel_shown_at
             .is_some_and(|shown_at| shown_at.elapsed() < Duration::from_millis(250))
     }
+
+    /// Claims the right to run a pending panel show. Returns `false` when
+    /// another show (whose caret lookup is still running) already owns it.
+    pub fn begin_panel_show(&self) -> bool {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if runtime.panel_show_pending {
+            false
+        } else {
+            runtime.panel_show_pending = true;
+            true
+        }
+    }
+
+    pub fn end_panel_show(&self) {
+        self.runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panel_show_pending = false;
+    }
 }
 
 #[cfg(test)]
@@ -212,5 +233,14 @@ mod tests {
         let state = state();
         state.mark_panel_shown();
         assert!(state.panel_just_shown());
+    }
+
+    #[test]
+    fn panel_show_pending_guard_is_exclusive() {
+        let state = state();
+        assert!(state.begin_panel_show());
+        assert!(!state.begin_panel_show());
+        state.end_panel_show();
+        assert!(state.begin_panel_show());
     }
 }

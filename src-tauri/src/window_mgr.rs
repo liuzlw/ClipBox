@@ -33,24 +33,24 @@ pub fn center_in(
     PhysicalPosition::new(x, y)
 }
 
-/// Places the panel near an anchor (usually the caret's bottom-left), below it
-/// with a gap, flipping above when it would overflow the work area, and
-/// clamping horizontally/vertically.
+/// Places the panel near an anchor, below its bottom edge with `gap`, flipping
+/// above its top edge when it would overflow the work area, and clamping
+/// horizontally/vertically.
 pub fn place_near(
-    anchor: PhysicalPosition<i32>,
+    anchor: caret::FocusAnchor,
     work_position: PhysicalPosition<i32>,
     work_size: PhysicalSize<u32>,
     size: PhysicalSize<u32>,
+    gap: i32,
 ) -> PhysicalPosition<i32> {
-    const GAP: i32 = 8;
     let min_x = work_position.x;
     let max_x = work_position.x + work_size.width as i32 - size.width as i32;
     let min_y = work_position.y;
     let max_y = work_position.y + work_size.height as i32 - size.height as i32;
 
     let x = anchor.x.clamp(min_x, max_x.max(min_x));
-    let below = anchor.y + GAP;
-    let above = anchor.y - size.height as i32 - GAP;
+    let below = anchor.bottom + gap;
+    let above = anchor.top - size.height as i32 - gap;
     let y = if below <= max_y { below } else { above };
     PhysicalPosition::new(x, y.clamp(min_y, max_y.max(min_y)))
 }
@@ -82,16 +82,47 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     }
 
+    // Capture the paste target now, on the main thread; the caret lookup may
+    // block on UI Automation and must not run on the event loop.
     if let Some(state) = app.try_state::<AppState>() {
         state.set_prev_hwnd(paste::current_foreground());
+        if !state.begin_panel_show() {
+            return Ok(());
+        }
     }
 
-    let focus_anchor = caret::focus_anchor();
+    let worker_app = app.clone();
+    std::thread::spawn(move || {
+        let anchor = caret::focus_anchor();
+        let main_app = worker_app.clone();
+        let scheduled = worker_app.run_on_main_thread(move || {
+            let _ = finalize_show_panel(&main_app, anchor);
+            if let Some(state) = main_app.try_state::<AppState>() {
+                state.end_panel_show();
+            }
+        });
+        if scheduled.is_err() {
+            if let Some(state) = worker_app.try_state::<AppState>() {
+                state.end_panel_show();
+            }
+        }
+    });
+    Ok(())
+}
+
+fn finalize_show_panel(app: &AppHandle, anchor: Option<caret::FocusAnchor>) -> tauri::Result<()> {
+    let Some(panel) = app.get_webview_window("panel") else {
+        return Ok(());
+    };
+    if panel.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+
     let cursor = app.cursor_position()?;
-    let anchor = focus_anchor
-        .map(|point| PhysicalPosition::new(point.x as f64, point.y as f64))
+    let anchor_point = anchor
+        .map(|anchor| PhysicalPosition::new(anchor.x as f64, anchor.bottom as f64))
         .unwrap_or(cursor);
-    let Some(monitor) = monitor_at(app, anchor) else {
+    let Some(monitor) = monitor_at(app, anchor_point) else {
         return Ok(());
     };
 
@@ -112,8 +143,18 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
         LogicalSize::new(logical_width, logical_height).to_physical::<u32>(monitor.scale_factor());
 
     let work = monitor.work_area();
-    let position = match focus_anchor {
-        Some(point) => place_near(point, work.position, work.size, target),
+    let gap = (8.0 * monitor.scale_factor()).round() as i32;
+    let work_width = work.size.width as u64;
+    let work_height = work.size.height as u64;
+    // Whole-window UIA results (e.g. an app exposing its top-level window as the
+    // focused element) are larger than three quarters of the work area; treat
+    // them as unusable and fall back to centering.
+    let usable_anchor = anchor.filter(|anchor| {
+        !((anchor.width as u64 * 4 > work_width * 3)
+            && (anchor.height as u64 * 4 > work_height * 3))
+    });
+    let position = match usable_anchor {
+        Some(anchor) => place_near(anchor, work.position, work.size, target, gap),
         None => center_in(work.position, work.size, target),
     };
     panel.set_position(position)?;
@@ -201,46 +242,60 @@ mod tests {
         assert_eq!(position, PhysicalPosition::new(500, 400));
     }
 
-    #[test]
-    fn places_below_caret_by_default() {
-        let position = place_near(
-            PhysicalPosition::new(100, 100),
-            PhysicalPosition::new(0, 0),
-            PhysicalSize::new(1000, 800),
-            PhysicalSize::new(400, 300),
-        );
-        assert_eq!(position, PhysicalPosition::new(100, 108));
+    fn anchor(x: i32, top: i32, bottom: i32) -> caret::FocusAnchor {
+        caret::FocusAnchor {
+            x,
+            top,
+            bottom,
+            width: 1,
+            height: (bottom - top) as u32,
+        }
     }
 
     #[test]
-    fn flips_above_when_below_overflows() {
+    fn places_below_caret_by_default() {
         let position = place_near(
-            PhysicalPosition::new(100, 700),
+            anchor(100, 100, 110),
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(1000, 800),
             PhysicalSize::new(400, 300),
+            8,
         );
-        assert_eq!(position, PhysicalPosition::new(100, 392));
+        assert_eq!(position, PhysicalPosition::new(100, 118));
+    }
+
+    #[test]
+    fn flips_above_without_covering_the_current_line() {
+        let position = place_near(
+            anchor(100, 690, 700),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1000, 800),
+            PhysicalSize::new(400, 300),
+            8,
+        );
+        assert_eq!(position, PhysicalPosition::new(100, 382));
     }
 
     #[test]
     fn clamps_right_edge() {
         let position = place_near(
-            PhysicalPosition::new(900, 100),
+            anchor(900, 100, 110),
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(1000, 800),
             PhysicalSize::new(400, 300),
+            8,
         );
-        assert_eq!(position, PhysicalPosition::new(600, 108));
+        assert_eq!(position, PhysicalPosition::new(600, 118));
     }
 
     #[test]
     fn clamps_left_and_top_edges() {
         let position = place_near(
-            PhysicalPosition::new(-50, -20),
+            anchor(-50, -30, -20),
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(1000, 800),
             PhysicalSize::new(400, 300),
+            8,
         );
         assert_eq!(position, PhysicalPosition::new(0, 0));
     }
@@ -248,11 +303,24 @@ mod tests {
     #[test]
     fn place_near_oversized_panel_pins_to_work_origin() {
         let position = place_near(
-            PhysicalPosition::new(50, 50),
+            anchor(50, 40, 50),
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(300, 200),
             PhysicalSize::new(400, 300),
+            8,
         );
         assert_eq!(position, PhysicalPosition::new(0, 0));
+    }
+
+    #[test]
+    fn place_near_handles_negative_work_origin() {
+        let position = place_near(
+            anchor(-2000, -200, -190),
+            PhysicalPosition::new(-1920, -100),
+            PhysicalSize::new(1920, 1080),
+            PhysicalSize::new(400, 300),
+            8,
+        );
+        assert_eq!(position, PhysicalPosition::new(-1920, -100));
     }
 }
