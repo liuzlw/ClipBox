@@ -81,5 +81,5 @@ export function useItems({
 
   const reload = useCallback(() => loadPage(0, false), [loadPage]);
 
-  return { items, total, loading, error, loadMore, reload };
+  return { items, total, loading, error, loadMore, reload, appliedQuery: debouncedQuery };
 }

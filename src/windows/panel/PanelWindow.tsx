@@ -40,6 +40,10 @@ export function PanelWindow() {
   const selectedItem: ItemPreview | undefined =
     selectedIndex >= 0 ? visible[selectedIndex] : undefined;
 
+  const normalizedQuery = query.trim();
+  const queryPending = normalizedQuery !== recent.appliedQuery.trim();
+  const listBusy = queryPending || recent.loading;
+
   const showToast = useCallback((message: string) => {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     setToast(message);
@@ -109,7 +113,7 @@ export function PanelWindow() {
       if (!item || actingRef.current) return;
       actingRef.current = true;
       try {
-        await api.pasteItem(item.id, settings?.autoPaste ?? true);
+        await api.pasteItem(item.id, settings?.autoPaste ?? false);
       } catch (error) {
         // The backend hides the panel before reporting `pasted: false`, so a
         // frontend toast would be invisible; it notifies the OS instead.
@@ -178,15 +182,17 @@ export function PanelWindow() {
       const target = event.target as HTMLElement;
       const typing =
         target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
-      if (typing && (event.key === "Delete" || event.key === "Backspace")) {
-        return;
-      }
+      if (typing && event.key === "Backspace" && query.length > 0) return;
 
       const actionable =
         event.key === "Enter" ||
         event.key === "Delete" ||
         event.key === "Backspace" ||
         ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d");
+      if (actionable && listBusy) {
+        event.preventDefault();
+        return;
+      }
       if (event.repeat && actionable) {
         event.preventDefault();
         return;
@@ -230,7 +236,17 @@ export function PanelWindow() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [visible, selectedIndex, selectedItem, useItem, copyItem, togglePin, remove]);
+  }, [
+    visible,
+    selectedIndex,
+    selectedItem,
+    query,
+    listBusy,
+    useItem,
+    copyItem,
+    togglePin,
+    remove,
+  ]);
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden bg-[var(--panel)] text-[var(--text)]">
