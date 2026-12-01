@@ -33,9 +33,14 @@ impl ClipboardHandler for Handler {
         // Capture the foreground app before the settle delay: a password
         // manager may hide itself and return focus elsewhere while we wait.
         let source = clip::source::foreground();
+        let source_app = source.as_ref().and_then(|info| info.app.clone());
         std::thread::sleep(Duration::from_millis(100));
         if let Err(error) = process(&self.app, source) {
-            emit_storage_error(&self.app, &format!("记录失败: {error}"));
+            let message = match source_app {
+                Some(app) => format!("记录失败 ({app}): {error}"),
+                None => format!("记录失败: {error}"),
+            };
+            emit_storage_error(&self.app, &message);
         }
         CallbackResult::Next
     }
@@ -44,6 +49,61 @@ impl ClipboardHandler for Handler {
         logging::line(&format!("clipboard watcher error: {error}"));
         CallbackResult::Next
     }
+}
+
+/// Builds one diagnostic line per clipboard event. Only metadata is logged:
+/// the source process name is included, but never the window title or content.
+fn event_line(source: Option<&clip::source::SourceInfo>, result: &str, detail: &str) -> String {
+    let app = source.and_then(|info| info.app.as_deref()).unwrap_or("-");
+    if detail.is_empty() {
+        format!("clipboard source={app} result={result}")
+    } else {
+        format!("clipboard source={app} result={result} {detail}")
+    }
+}
+
+/// Maps a non-payload read outcome to the `(result, detail)` fields of the
+/// diagnostic line. `Payload` returns `None` because the stored line is
+/// emitted later, after the size limit and database write are known.
+fn read_outcome_line(outcome: &clip::read::ReadOutcome) -> Option<(&'static str, String)> {
+    match outcome {
+        clip::read::ReadOutcome::Payload(_) => None,
+        clip::read::ReadOutcome::Empty {
+            text_error,
+            image_error,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(error) = text_error {
+                parts.push(format!("text_error=\"{}\"", sanitize_log_value(error)));
+            }
+            if let Some(error) = image_error {
+                parts.push(format!("image_error=\"{}\"", sanitize_log_value(error)));
+            }
+            Some(("no_content", parts.join(" ")))
+        }
+        clip::read::ReadOutcome::TextTooLarge { bytes, limit } => Some((
+            "skipped",
+            format!("reason=text_too_large bytes={bytes} limit={limit}"),
+        )),
+        clip::read::ReadOutcome::ImageTooLarge {
+            width,
+            height,
+            limit,
+        } => Some((
+            "skipped",
+            format!("reason=image_too_large {width}x{height} limit={limit}"),
+        )),
+    }
+}
+
+/// Keeps each event on a single log line even if a dependency's error text
+/// contains newlines.
+fn sanitize_log_value(value: &str) -> String {
+    value.replace(['\r', '\n'], " ")
+}
+
+fn log_event(source: Option<&clip::source::SourceInfo>, result: &str, detail: &str) {
+    logging::line(&event_line(source, result, detail));
 }
 
 fn settings_snapshot(state: &AppState) -> Settings {
@@ -59,6 +119,11 @@ pub fn emit_storage_error(app: &AppHandle, message: &str) {
     let _ = app.emit("storage://error", serde_json::json!({ "message": message }));
 }
 
+enum PreparedPng {
+    Encoded(Vec<u8>),
+    TooLarge { png_bytes: usize },
+}
+
 /// Encodes the image once so the configured limit is applied to the PNG bytes
 /// that will actually be stored, not to the much larger raw RGBA buffer.
 fn prepare_image_png(
@@ -66,41 +131,49 @@ fn prepare_image_png(
     height: u32,
     rgba: &[u8],
     max_image_mb: u64,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<PreparedPng, String> {
     let png = storage::encode_png(width, height, rgba)?;
     let limit = max_image_mb.saturating_mul(1024 * 1024);
     if png.len() as u64 > limit {
-        logging::line(&format!(
-            "image skipped: encoded PNG is {} bytes, over the {} MB limit",
-            png.len(),
-            max_image_mb
-        ));
-        return Ok(None);
+        return Ok(PreparedPng::TooLarge {
+            png_bytes: png.len(),
+        });
     }
-    Ok(Some(png))
+    Ok(PreparedPng::Encoded(png))
 }
 
 fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.is_paused() {
+        log_event(source.as_ref(), "skipped", "reason=paused");
         return Ok(());
     }
     let settings = settings_snapshot(&state);
 
     if clip::sensitive::windows_opt_out() {
+        log_event(source.as_ref(), "skipped", "reason=clipboard_opt_out");
         return Ok(());
     }
 
-    if let Some(info) = &source {
-        if clip::sensitive::is_blacklisted(info.app.as_deref(), &settings.blacklist) {
+    if source.as_ref().is_some_and(|info| {
+        clip::sensitive::is_blacklisted(info.app.as_deref(), &settings.blacklist)
+    }) {
+        log_event(source.as_ref(), "skipped", "reason=blacklist");
+        return Ok(());
+    }
+
+    let outcome = clip::read::read(1024 * 1024)?;
+    let payload = match outcome {
+        clip::read::ReadOutcome::Payload(payload) => payload,
+        outcome => {
+            if let Some((result, detail)) = read_outcome_line(&outcome) {
+                log_event(source.as_ref(), result, &detail);
+            }
             return Ok(());
         }
-    }
-
-    let Some(payload) = clip::read::read(1024 * 1024)? else {
-        return Ok(());
     };
     if state.take_ignore(&payload.hash) {
+        log_event(source.as_ref(), "skipped", "reason=own_write");
         return Ok(());
     }
 
@@ -112,12 +185,20 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
             width,
             height,
             rgba,
-        } => {
-            let Some(png) = prepare_image_png(*width, *height, rgba, settings.max_image_mb)? else {
+        } => match prepare_image_png(*width, *height, rgba, settings.max_image_mb)? {
+            PreparedPng::Encoded(png) => Some(png),
+            PreparedPng::TooLarge { png_bytes } => {
+                log_event(
+                    source.as_ref(),
+                    "skipped",
+                    &format!(
+                        "reason=image_over_limit png_bytes={png_bytes} limit_mb={}",
+                        settings.max_image_mb
+                    ),
+                );
                 return Ok(());
-            };
-            Some(png)
-        }
+            }
+        },
     };
 
     let (width, height, size_bytes) = match &payload.content {
@@ -129,10 +210,16 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         ),
     };
 
-    let (source_app, source_title) = match source {
-        Some(info) => (info.app, info.title),
-        None => (None, None),
+    let stored_detail = match (&payload.content, image_png.as_ref()) {
+        (Content::Text(text), _) => format!("kind=text bytes={}", text.len()),
+        (Content::Image { width, height, .. }, Some(png)) => {
+            format!("kind=image {width}x{height} png={}", png.len())
+        }
+        (Content::Image { width, height, .. }, None) => format!("kind=image {width}x{height}"),
     };
+
+    let source_app = source.as_ref().and_then(|info| info.app.clone());
+    let source_title = source.as_ref().and_then(|info| info.title.clone());
 
     let mut new_item = NewItem {
         kind: match &payload.content {
@@ -145,7 +232,7 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         },
         image_path: None,
         thumb_path: None,
-        hash: payload.hash,
+        hash: payload.hash.clone(),
         source_app,
         source_title,
         width,
@@ -154,11 +241,12 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
     };
 
     let mut created = Vec::new();
-    let stored = (|| -> Result<(), String> {
+    let stored = (|| -> Result<bool, String> {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
+        let existing = db::repo::exists(&connection, &new_item.hash).map_err(|e| e.to_string())?;
         if let (
             Content::Image {
                 width,
@@ -170,7 +258,7 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         {
             // Only write files for a hash we have not stored yet. Re-copying
             // an existing item must not overwrite or later remove its files.
-            if !db::repo::exists(&connection, &new_item.hash).map_err(|e| e.to_string())? {
+            if !existing {
                 let (image_path, thumb_path) = storage::save_encoded_image(
                     &state.data_dir,
                     &new_item.hash,
@@ -186,15 +274,25 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
             }
         }
         db::repo::upsert(&connection, &new_item, now_ms()).map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(existing)
     })();
 
-    if let Err(error) = stored {
-        for relative in created {
-            storage::remove(&state.data_dir, Some(&relative));
+    let existing = match stored {
+        Ok(existing) => existing,
+        Err(error) => {
+            for relative in created {
+                storage::remove(&state.data_dir, Some(&relative));
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
+
+    let detail = if existing {
+        format!("{stored_detail} duplicate=true")
+    } else {
+        stored_detail
+    };
+    log_event(source.as_ref(), "stored", &detail);
 
     let _ = app.emit("items://changed", serde_json::json!({ "reason": "insert" }));
     maybe_cleanup(app);
@@ -253,6 +351,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn event_line_includes_source_app_and_detail() {
+        let source = clip::source::SourceInfo {
+            app: Some("chrome.exe".into()),
+            title: Some("Secret Page - Chrome".into()),
+        };
+
+        assert_eq!(
+            event_line(Some(&source), "stored", "kind=text bytes=42"),
+            "clipboard source=chrome.exe result=stored kind=text bytes=42"
+        );
+    }
+
+    #[test]
+    fn event_line_never_includes_window_title() {
+        let source = clip::source::SourceInfo {
+            app: Some("chrome.exe".into()),
+            title: Some("Secret Page - Chrome".into()),
+        };
+
+        let line = event_line(Some(&source), "stored", "kind=text bytes=42");
+
+        assert!(!line.contains("Secret Page"));
+    }
+
+    #[test]
+    fn event_line_uses_dash_when_source_is_missing() {
+        assert_eq!(
+            event_line(None, "skipped", "reason=paused"),
+            "clipboard source=- result=skipped reason=paused"
+        );
+    }
+
+    #[test]
+    fn event_line_omits_an_empty_detail() {
+        assert_eq!(
+            event_line(None, "stored", ""),
+            "clipboard source=- result=stored"
+        );
+    }
+
+    #[test]
+    fn payload_read_has_no_skip_line() {
+        let outcome = clip::read::ReadOutcome::Payload(clip::read::Payload {
+            content: Content::Text("secret".into()),
+            hash: "hash".into(),
+        });
+
+        assert!(read_outcome_line(&outcome).is_none());
+    }
+
+    #[test]
+    fn empty_read_logs_both_probe_errors() {
+        let outcome = clip::read::ReadOutcome::Empty {
+            text_error: Some("no text".into()),
+            image_error: Some("unsupported format".into()),
+        };
+
+        assert_eq!(
+            read_outcome_line(&outcome),
+            Some((
+                "no_content",
+                "text_error=\"no text\" image_error=\"unsupported format\"".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn empty_read_keeps_errors_on_one_line() {
+        let outcome = clip::read::ReadOutcome::Empty {
+            text_error: None,
+            image_error: Some("line one\nline two".into()),
+        };
+
+        let (_, detail) = read_outcome_line(&outcome).unwrap();
+
+        assert!(!detail.contains('\n'));
+    }
+
+    #[test]
+    fn oversized_text_logs_size_and_limit() {
+        let outcome = clip::read::ReadOutcome::TextTooLarge {
+            bytes: 1_048_577,
+            limit: 1_048_576,
+        };
+
+        assert_eq!(
+            read_outcome_line(&outcome),
+            Some((
+                "skipped",
+                "reason=text_too_large bytes=1048577 limit=1048576".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn oversized_image_logs_dimensions_and_limit() {
+        let outcome = clip::read::ReadOutcome::ImageTooLarge {
+            width: 9000,
+            height: 8000,
+            limit: 8192,
+        };
+
+        assert_eq!(
+            read_outcome_line(&outcome),
+            Some((
+                "skipped",
+                "reason=image_too_large 9000x8000 limit=8192".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn screenshot_sized_image_passes_default_limit() {
         // 1920x1440 RGBA is ~11 MB, which used to exceed the 10 MB limit even
         // though the encoded PNG is only a few KB.
@@ -260,10 +470,12 @@ mod tests {
         let rgba = vec![0u8; (width * height * 4) as usize];
         assert!((rgba.len() as u64) > 10 * 1024 * 1024);
 
-        let png = prepare_image_png(width, height, &rgba, 10).unwrap();
+        let prepared = prepare_image_png(width, height, &rgba, 10).unwrap();
 
-        assert!(png.is_some(), "screenshot-sized images must be recorded");
-        assert!((png.unwrap().len() as u64) < 10 * 1024 * 1024);
+        let PreparedPng::Encoded(png) = prepared else {
+            panic!("screenshot-sized images must be recorded");
+        };
+        assert!((png.len() as u64) < 10 * 1024 * 1024);
     }
 
     #[test]
@@ -277,11 +489,11 @@ mod tests {
             *byte = (state >> 24) as u8;
         }
 
-        let png = prepare_image_png(width, height, &rgba, 1).unwrap();
+        let prepared = prepare_image_png(width, height, &rgba, 1).unwrap();
 
-        assert!(
-            png.is_none(),
-            "PNG over the configured limit must be skipped"
-        );
+        let PreparedPng::TooLarge { png_bytes } = prepared else {
+            panic!("PNG over the configured limit must be skipped");
+        };
+        assert!(png_bytes > 1024 * 1024);
     }
 }
