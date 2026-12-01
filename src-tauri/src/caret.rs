@@ -10,19 +10,58 @@ pub struct FocusAnchor {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorSource {
+    Win32Caret,
+    UiaFocus,
+    None,
+}
+
+impl AnchorSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Win32Caret => "win32_caret",
+            Self::UiaFocus => "uia_focus",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchorProbe {
+    pub anchor: Option<FocusAnchor>,
+    pub source: AnchorSource,
+}
+
 /// Returns a screen-space anchor at the current text caret (Windows), else at
-/// the focused UI element (UI Automation), else None.
-pub fn focus_anchor() -> Option<FocusAnchor> {
+/// the focused UI element (UI Automation), else None. The source is reported
+/// so panel-position diagnostics can explain which path produced the anchor.
+pub fn focus_anchor() -> AnchorProbe {
     #[cfg(windows)]
     {
         if let Some(anchor) = windows_caret_anchor() {
-            return Some(anchor);
+            return AnchorProbe {
+                anchor: Some(anchor),
+                source: AnchorSource::Win32Caret,
+            };
         }
-        return uia_focus_anchor();
+        if let Some(anchor) = uia_focus_anchor() {
+            return AnchorProbe {
+                anchor: Some(anchor),
+                source: AnchorSource::UiaFocus,
+            };
+        }
+        AnchorProbe {
+            anchor: None,
+            source: AnchorSource::None,
+        }
     }
     #[cfg(not(windows))]
     {
-        None
+        AnchorProbe {
+            anchor: None,
+            source: AnchorSource::None,
+        }
     }
 }
 
@@ -135,5 +174,17 @@ fn uia_worker(receiver: std::sync::mpsc::Receiver<UiaRequest>) {
             })
         });
         let _ = reply.send(anchor);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anchor_source_labels_are_stable() {
+        assert_eq!(AnchorSource::Win32Caret.label(), "win32_caret");
+        assert_eq!(AnchorSource::UiaFocus.label(), "uia_focus");
+        assert_eq!(AnchorSource::None.label(), "none");
     }
 }
