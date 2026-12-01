@@ -35,6 +35,26 @@ pub enum ReadOutcome {
 
 pub const MAX_IMAGE_DIMENSION: u32 = 8192;
 
+#[cfg(windows)]
+fn image_payload(width: u32, height: u32, rgba: Vec<u8>) -> ReadOutcome {
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return ReadOutcome::ImageTooLarge {
+            width,
+            height,
+            limit: MAX_IMAGE_DIMENSION,
+        };
+    }
+    let hash = hash_image(width, height, &rgba);
+    ReadOutcome::Payload(Payload {
+        content: Content::Image {
+            width,
+            height,
+            rgba,
+        },
+        hash,
+    })
+}
+
 pub fn read(max_text_bytes: usize) -> Result<ReadOutcome, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
 
@@ -91,8 +111,41 @@ pub fn read(max_text_bytes: usize) -> Result<ReadOutcome, String> {
         }));
     }
 
+    // Arboard 3.7 cannot decode the CF_DIBV5 layout produced by PixPin (and
+    // similar tools). Fall back to reading the raw format ourselves.
+    #[cfg(windows)]
+    {
+        match crate::clip::dibv5::read() {
+            Ok(Some(image)) => {
+                return Ok(image_payload(image.width, image.height, image.rgba));
+            }
+            Ok(None) => {}
+            Err(fallback_error) => {
+                return Ok(ReadOutcome::Empty {
+                    text_error,
+                    image_error: Some(match image_error {
+                        Some(error) => format!("{error}; dibv5 fallback: {fallback_error}"),
+                        None => format!("dibv5 fallback: {fallback_error}"),
+                    }),
+                });
+            }
+        }
+    }
+
     Ok(ReadOutcome::Empty {
         text_error,
         image_error,
     })
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_image_respects_dimension_limit() {
+        let outcome = image_payload(MAX_IMAGE_DIMENSION + 1, 1, vec![0; 4]);
+
+        assert!(matches!(outcome, ReadOutcome::ImageTooLarge { .. }));
+    }
 }
