@@ -201,6 +201,7 @@ pub fn run() {
             commands::delete_item,
             commands::clear_all,
             commands::copy_item,
+            commands::copy_items,
             commands::paste_item,
             commands::get_settings,
             commands::update_settings,

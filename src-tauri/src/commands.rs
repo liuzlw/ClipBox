@@ -187,6 +187,44 @@ pub fn copy_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     Ok(())
 }
 
+fn merge_text_details(details: &[Option<ItemDetail>]) -> Result<(String, usize), String> {
+    let mut texts = Vec::new();
+    for detail in details.iter().flatten() {
+        if detail.base.kind != "text" {
+            continue;
+        }
+        if let Some(text) = detail.content.as_deref().filter(|text| !text.is_empty()) {
+            texts.push(text);
+        }
+    }
+    if texts.is_empty() {
+        return Err("没有可合并的文本内容".to_string());
+    }
+    Ok((texts.join("\n"), texts.len()))
+}
+
+#[tauri::command]
+pub fn copy_items(state: State<'_, AppState>, ids: Vec<i64>) -> Result<usize, String> {
+    let details = {
+        let connection = state
+            .db
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        ids.iter()
+            .map(|id| db::repo::get(&connection, *id).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    let (text, count) = merge_text_details(&details)?;
+    let prepared = paste::prepare_text(text);
+    let hash = prepared.hash.clone();
+    state.remember_own_write(hash.clone());
+    if let Err(error) = paste::write(prepared) {
+        state.forget_own_write(&hash);
+        return Err(error);
+    }
+    Ok(count)
+}
+
 #[tauri::command]
 pub fn paste_item(
     app: AppHandle,
@@ -482,6 +520,68 @@ mod tests {
         assert_eq!(
             absolute(Path::new("/data"), Some("images/a.png".into())).map(PathBuf::from),
             Some(Path::new("/data").join("images/a.png"))
+        );
+    }
+
+    fn detail(id: i64, kind: &str, content: Option<&str>) -> ItemDetail {
+        ItemDetail {
+            base: crate::db::model::ItemPreview {
+                id,
+                kind: kind.to_string(),
+                preview: String::new(),
+                thumb_path: None,
+                source_app: None,
+                source_title: None,
+                width: None,
+                height: None,
+                size_bytes: None,
+                pinned: false,
+                created_at: 0,
+                updated_at: 0,
+            },
+            content: content.map(str::to_string),
+            image_path: None,
+        }
+    }
+
+    #[test]
+    fn merge_text_details_keeps_selection_order() {
+        let details = vec![
+            Some(detail(1, "text", Some("C"))),
+            Some(detail(2, "text", Some("A"))),
+        ];
+        assert_eq!(
+            merge_text_details(&details).unwrap(),
+            ("C\nA".to_string(), 2)
+        );
+    }
+
+    #[test]
+    fn merge_text_details_skips_images_and_empty_text() {
+        let details = vec![
+            Some(detail(1, "text", Some("A"))),
+            Some(detail(2, "image", None)),
+            Some(detail(3, "text", Some(""))),
+            Some(detail(4, "text", Some("B"))),
+        ];
+        assert_eq!(
+            merge_text_details(&details).unwrap(),
+            ("A\nB".to_string(), 2)
+        );
+    }
+
+    #[test]
+    fn merge_text_details_skips_missing_items() {
+        let details = vec![None, Some(detail(1, "text", Some("A")))];
+        assert_eq!(merge_text_details(&details).unwrap(), ("A".to_string(), 1));
+    }
+
+    #[test]
+    fn merge_text_details_rejects_empty_selection() {
+        let details = vec![None, Some(detail(2, "image", None))];
+        assert_eq!(
+            merge_text_details(&details).unwrap_err(),
+            "没有可合并的文本内容"
         );
     }
 }

@@ -29,6 +29,7 @@ export const api = {
   deleteItem: (id: number) => call<void>("delete_item", { id }),
   clearAll: () => call<void>("clear_all"),
   copyItem: (id: number) => call<void>("copy_item", { id }),
+  copyItems: (ids: number[]) => call<number>("copy_items", { ids }),
   pasteItem: (id: number, autoPaste: boolean) =>
     call<PasteResult>("paste_item", { params: { id, autoPaste } }),
   getSettings: () => call<SettingsView>("get_settings"),

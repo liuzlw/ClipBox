@@ -58,6 +58,15 @@ pub fn prepare(data_dir: &Path, detail: &ItemDetail) -> Result<PreparedClipboard
     })
 }
 
+/// Builds a text payload whose hash is recorded for own-write suppression.
+pub fn prepare_text(text: String) -> PreparedClipboard {
+    let hash = hash_text(&text);
+    PreparedClipboard {
+        payload: Prepared::Text(text),
+        hash,
+    }
+}
+
 pub fn write(prepared: PreparedClipboard) -> Result<(), String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
     match prepared.payload {
@@ -246,5 +255,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = prepare(dir.path(), &detail("image", None, None)).unwrap_err();
         assert_eq!(err, "图片文件缺失");
+    }
+
+    #[test]
+    fn prepare_text_hashes_the_merged_payload() {
+        let prepared = prepare_text("A\nB".to_string());
+        match prepared.payload {
+            Prepared::Text(text) => assert_eq!(text, "A\nB"),
+            _ => panic!("expected text payload"),
+        }
+        assert_eq!(prepared.hash, hash_text("A\nB"));
     }
 }
