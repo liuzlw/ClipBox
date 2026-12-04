@@ -54,16 +54,26 @@ export function ItemList({
     <div className="min-h-0 flex-1 overflow-y-auto p-2">
       {items.map((item) => (
         <div key={item.id} className="mb-1 flex items-center gap-2 pl-2">
-          <input
-            type="checkbox"
-            className="h-4 w-4 shrink-0 accent-[var(--accent)]"
-            checked={checkedIds.includes(item.id)}
-            disabled={item.kind !== "text"}
+          <span
+            className="flex h-4 w-4 shrink-0 items-center justify-center"
             title={item.kind !== "text" ? "批量复制仅支持文本" : undefined}
-            aria-label={item.kind !== "text" ? "批量选择（仅支持文本）" : "批量选择"}
-            onClick={(event) => event.stopPropagation()}
-            onChange={(event) => onToggleCheck(item, event.target.checked)}
-          />
+          >
+            <input
+              type="checkbox"
+              className={`h-4 w-4 shrink-0 accent-[var(--accent)] ${
+                item.kind !== "text" ? "pointer-events-none" : ""
+              }`}
+              checked={checkedIds.includes(item.id)}
+              disabled={item.kind !== "text"}
+              aria-label={
+                item.kind !== "text"
+                  ? `批量选择（仅支持文本）：${item.preview}`
+                  : `批量选择：${item.preview}`
+              }
+              onClick={(event) => event.stopPropagation()}
+              onChange={(event) => onToggleCheck(item, event.target.checked)}
+            />
+          </span>
           <button
             onClick={() => onSelect(item.id)}
             onDoubleClick={() => onOpen(item)}

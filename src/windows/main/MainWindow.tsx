@@ -358,7 +358,10 @@ export function MainWindow() {
           setConfirmClear(false);
           void api
             .clearAll()
-            .then(() => showToast("历史已清空"))
+            .then(() => {
+              setCheckedIds([]);
+              showToast("历史已清空");
+            })
             .catch((error) => showToast(String(error)));
         }}
       />
