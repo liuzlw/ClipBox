@@ -282,8 +282,7 @@ export function PanelWindow() {
                 <button
                   key={item.id}
                   data-id={item.id}
-                  onClick={() => setSelectedId(item.id)}
-                  onDoubleClick={() => {
+                  onClick={() => {
                     setSelectedId(item.id);
                     void useItem(item);
                   }}
@@ -326,8 +325,7 @@ export function PanelWindow() {
               <button
                 key={item.id}
                 data-id={item.id}
-                onClick={() => setSelectedId(item.id)}
-                onDoubleClick={() => {
+                onClick={() => {
                   setSelectedId(item.id);
                   void useItem(item);
                 }}
@@ -354,7 +352,7 @@ export function PanelWindow() {
       </div>
 
       <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2 text-[11px] text-[var(--muted)]">
-        <span>↑↓ 选择 · Enter 粘贴 · Ctrl+Enter 复制</span>
+        <span>↑↓ 选择 · 单击/Enter 粘贴 · Ctrl+Enter 复制</span>
         <span className="flex items-center gap-3">
           <button
             onClick={() => void togglePin(selectedItem)}
