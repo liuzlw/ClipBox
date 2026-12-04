@@ -10,7 +10,9 @@ export function ItemList({
   loading,
   hasFilter,
   selectedId,
+  checkedIds,
   onSelect,
+  onToggleCheck,
   onOpen,
   onContextMenu,
   onLoadMore,
@@ -20,7 +22,9 @@ export function ItemList({
   loading: boolean;
   hasFilter: boolean;
   selectedId: number | null;
+  checkedIds: number[];
   onSelect: (id: number) => void;
+  onToggleCheck: (item: ItemPreview, checked: boolean) => void;
   onOpen: (item: ItemPreview) => void;
   onContextMenu: (event: ReactMouseEvent, item: ItemPreview) => void;
   onLoadMore: () => void;
@@ -49,29 +53,40 @@ export function ItemList({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto p-2">
       {items.map((item) => (
-        <button
-          key={item.id}
-          onClick={() => onSelect(item.id)}
-          onDoubleClick={() => onOpen(item)}
-          onContextMenu={(event) => onContextMenu(event, item)}
-          className={`mb-1 flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left ${
-            selectedId === item.id ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--hover)]"
-          }`}
-        >
-          <Thumb item={item} className="h-11 w-14 shrink-0" />
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-sm">{item.preview}</span>
-            <span className="block truncate text-[11px] text-[var(--muted)]">
-              {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
-              {item.kind === "image" && item.width && item.height
-                ? ` · ${item.width}×${item.height}`
-                : ""}
+        <div key={item.id} className="mb-1 flex items-center gap-2 pl-2">
+          <input
+            type="checkbox"
+            className="h-4 w-4 shrink-0 accent-[var(--accent)]"
+            checked={checkedIds.includes(item.id)}
+            disabled={item.kind !== "text"}
+            title={item.kind !== "text" ? "批量复制仅支持文本" : undefined}
+            aria-label={item.kind !== "text" ? "批量选择（仅支持文本）" : "批量选择"}
+            onClick={(event) => event.stopPropagation()}
+            onChange={(event) => onToggleCheck(item, event.target.checked)}
+          />
+          <button
+            onClick={() => onSelect(item.id)}
+            onDoubleClick={() => onOpen(item)}
+            onContextMenu={(event) => onContextMenu(event, item)}
+            className={`flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-2 text-left ${
+              selectedId === item.id ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--hover)]"
+            }`}
+          >
+            <Thumb item={item} className="h-11 w-14 shrink-0" />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm">{item.preview}</span>
+              <span className="block truncate text-[11px] text-[var(--muted)]">
+                {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
+                {item.kind === "image" && item.width && item.height
+                  ? ` · ${item.width}×${item.height}`
+                  : ""}
+              </span>
             </span>
-          </span>
-          {item.pinned && (
-            <Star size={14} className="shrink-0 fill-amber-400 text-amber-500" />
-          )}
-        </button>
+            {item.pinned && (
+              <Star size={14} className="shrink-0 fill-amber-400 text-amber-500" />
+            )}
+          </button>
+        </div>
       ))}
 
       {items.length < total && (

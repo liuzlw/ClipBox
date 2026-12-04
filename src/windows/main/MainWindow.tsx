@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Search, Settings, Trash2 } from "lucide-react";
 import { api } from "../../lib/ipc";
+import { toggleOrdered } from "../../lib/selection";
 import { useItems } from "../../hooks/useItems";
 import { useSettings } from "../../hooks/useSettings";
 import { useTheme } from "../../hooks/useTheme";
@@ -24,6 +25,7 @@ export function MainWindow() {
   const [query, setQuery] = useState("");
   const [sources, setSources] = useState<SourceCount[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [checkedIds, setCheckedIds] = useState<number[]>([]);
   const [menu, setMenu] = useState<{ x: number; y: number; item: ItemPreview } | null>(null);
   const [detail, setDetail] = useState<ItemPreview | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
@@ -135,6 +137,21 @@ export function MainWindow() {
     [showToast],
   );
 
+  const toggleCheck = useCallback((item: ItemPreview, checked: boolean) => {
+    setCheckedIds((current) => toggleOrdered(current, item.id, checked));
+  }, []);
+
+  const copyChecked = useCallback(async () => {
+    if (checkedIds.length === 0) return;
+    try {
+      const count = await api.copyItems(checkedIds);
+      setCheckedIds([]);
+      showToast(`已合并复制 ${count} 条`);
+    } catch (error) {
+      showToast(String(error));
+    }
+  }, [checkedIds, showToast]);
+
   const togglePin = useCallback(
     async (item: ItemPreview) => {
       try {
@@ -152,6 +169,7 @@ export function MainWindow() {
       try {
         await api.deleteItem(id);
         setSelectedId((current) => (current === id ? null : current));
+        setCheckedIds((current) => current.filter((entry) => entry !== id));
         await reload();
         showToast("已删除");
       } catch (error) {
@@ -222,12 +240,14 @@ export function MainWindow() {
           setCategory(next);
           setSource(null);
           setSelectedId(null);
+          setCheckedIds([]);
           setMenu(null);
         }}
         onChangeSource={(next) => {
           setSource(next);
           setCategory("all");
           setSelectedId(null);
+          setCheckedIds([]);
           setMenu(null);
         }}
       />
@@ -242,6 +262,7 @@ export function MainWindow() {
               onChange={(event) => {
                 setQuery(event.target.value);
                 setSelectedId(null);
+                setCheckedIds([]);
                 setMenu(null);
               }}
               placeholder="搜索文本内容…"
@@ -271,13 +292,33 @@ export function MainWindow() {
           </button>
         </header>
 
+        {checkedIds.length > 0 && (
+          <div className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2 text-xs">
+            <span className="text-[var(--muted)]">已选 {checkedIds.length} 条</span>
+            <button
+              onClick={() => void copyChecked()}
+              className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white hover:opacity-90"
+            >
+              合并复制
+            </button>
+            <button
+              onClick={() => setCheckedIds([])}
+              className="text-[var(--muted)] hover:text-[var(--text)]"
+            >
+              清空选择
+            </button>
+          </div>
+        )}
+
         <ItemList
           items={items}
           total={total}
           loading={loading}
           hasFilter={hasFilter}
           selectedId={selectedId}
+          checkedIds={checkedIds}
           onSelect={setSelectedId}
+          onToggleCheck={toggleCheck}
           onOpen={(item) => void copyItem(item)}
           onContextMenu={(event, item) => {
             event.preventDefault();
