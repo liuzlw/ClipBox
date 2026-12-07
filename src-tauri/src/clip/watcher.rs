@@ -238,6 +238,8 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         width,
         height,
         size_bytes,
+        html: None,
+        rtf: None,
     };
 
     let mut created = Vec::new();

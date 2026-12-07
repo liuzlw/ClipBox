@@ -262,6 +262,8 @@ fn store_merged_text(
         width: None,
         height: None,
         size_bytes: Some(text.len() as i64),
+        html: None,
+        rtf: None,
     };
     db::repo::upsert(conn, &item, now)
 }

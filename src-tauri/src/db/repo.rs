@@ -1,7 +1,7 @@
 // 条目仓库（Task 5 实现）
 
 use super::model::{
-    DeletedFiles, ItemDetail, ItemPage, ItemPreview, ListFilter, NewItem, SourceCount,
+    DeletedFiles, ItemDetail, ItemPage, ItemPreview, ItemRich, ListFilter, NewItem, SourceCount,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -36,13 +36,18 @@ fn row_to_preview(row: &Row<'_>) -> rusqlite::Result<ItemPreview> {
 // hash is content-derived, so kind/content/image geometry never change on conflict.
 pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i64> {
     conn.query_row(
-        "INSERT INTO item (kind, content, image_path, thumb_path, hash, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?11)
+        "INSERT INTO item (kind, content, image_path, thumb_path, hash, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at, html, rtf)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?11, ?12, ?13)
          ON CONFLICT(hash) DO UPDATE SET
            updated_at = excluded.updated_at,
            source_app = excluded.source_app,
            source_title = excluded.source_title,
-           size_bytes = excluded.size_bytes
+           html = COALESCE(excluded.html, item.html),
+           rtf = COALESCE(excluded.rtf, item.rtf),
+           size_bytes = CASE
+             WHEN excluded.html IS NULL AND excluded.rtf IS NULL THEN item.size_bytes
+             ELSE excluded.size_bytes
+           END
          RETURNING id",
         params![
             &item.kind,
@@ -55,10 +60,56 @@ pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i
             item.width,
             item.height,
             item.size_bytes,
-            now
+            now,
+            item.html.as_deref(),
+            item.rtf.as_deref()
         ],
         |row| row.get(0),
     )
+}
+
+pub fn get_with_rich(
+    conn: &Connection,
+    id: i64,
+) -> rusqlite::Result<Option<(ItemDetail, ItemRich)>> {
+    conn.query_row(
+        &format!(
+            "SELECT {PREVIEW_COLUMNS}, content, image_path, html, rtf FROM item WHERE id = ?1"
+        ),
+        [id],
+        |row| {
+            Ok((
+                ItemDetail {
+                    base: row_to_preview(row)?,
+                    content: row.get(12)?,
+                    image_path: row.get(13)?,
+                },
+                ItemRich {
+                    html: row.get(14)?,
+                    rtf: row.get(15)?,
+                },
+            ))
+        },
+    )
+    .optional()
+}
+
+/// Returns `(kind, content)` without loading the rich-format blobs.
+pub fn get_text(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    conn.query_row(
+        "SELECT kind, content FROM item WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+/// Returns the pinned flag without loading the rich-format blobs.
+pub fn pinned(conn: &Connection, id: i64) -> rusqlite::Result<Option<bool>> {
+    conn.query_row("SELECT pinned FROM item WHERE id = ?1", [id], |row| {
+        Ok(row.get::<_, i64>(0)? != 0)
+    })
+    .optional()
 }
 
 pub fn exists(conn: &Connection, hash: &str) -> rusqlite::Result<bool> {
@@ -207,6 +258,8 @@ fn text_item(hash: &str, content: &str) -> NewItem {
         width: None,
         height: None,
         size_bytes: Some(content.len() as i64),
+        html: None,
+        rtf: None,
     }
 }
 
@@ -223,6 +276,8 @@ fn image_item(hash: &str, source_app: Option<&str>) -> NewItem {
         width: Some(800),
         height: Some(600),
         size_bytes: Some(1024),
+        html: None,
+        rtf: None,
     }
 }
 
@@ -518,5 +573,44 @@ mod tests {
         assert!(clear(&conn).unwrap().is_empty());
         assert_eq!(counts(&conn).unwrap(), (0, 0, 0, 0));
         assert!(sources(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_with_rich_returns_formats_and_upsert_keeps_them() {
+        let (_dir, conn) = setup();
+        let mut item = text_item("h1", "hello");
+        item.html = Some(b"<b>hello</b>".to_vec());
+        item.rtf = Some(b"{\\rtf1 hello}".to_vec());
+        item.size_bytes = Some(item.content.as_ref().unwrap().len() as i64 + 6 + 13);
+        let id = upsert(&conn, &item, 1000).unwrap();
+
+        let (_, rich) = get_with_rich(&conn, id).unwrap().unwrap();
+        assert_eq!(rich.html.as_deref(), Some(&b"<b>hello</b>"[..]));
+        assert_eq!(rich.rtf.as_deref(), Some(&b"{\\rtf1 hello}"[..]));
+
+        // A later plain-text copy of the same text must not erase rich formats.
+        let plain = text_item("h1", "hello");
+        upsert(&conn, &plain, 2000).unwrap();
+        let (detail, rich) = get_with_rich(&conn, id).unwrap().unwrap();
+        assert_eq!(detail.content.as_deref(), Some("hello"));
+        assert!(rich.html.is_some() && rich.rtf.is_some());
+        assert_eq!(detail.base.size_bytes, item.size_bytes);
+    }
+
+    #[test]
+    fn get_text_and_pinned_do_not_require_rich_columns() {
+        let (_dir, conn) = setup();
+        let mut item = text_item("h1", "hello");
+        item.html = Some(vec![0u8; 1024]);
+        let id = upsert(&conn, &item, 1000).unwrap();
+        set_pinned(&conn, id, true).unwrap();
+
+        assert_eq!(
+            get_text(&conn, id).unwrap(),
+            Some(("text".to_string(), Some("hello".to_string())))
+        );
+        assert_eq!(pinned(&conn, id).unwrap(), Some(true));
+        assert_eq!(get_text(&conn, 999).unwrap(), None);
+        assert_eq!(pinned(&conn, 999).unwrap(), None);
     }
 }

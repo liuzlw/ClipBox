@@ -89,6 +89,8 @@ mod tests {
             width: None,
             height: None,
             size_bytes: None,
+            html: None,
+            rtf: None,
         }
     }
 

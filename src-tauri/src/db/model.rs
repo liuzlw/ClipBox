@@ -26,6 +26,12 @@ pub struct ItemDetail {
     pub image_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ItemRich {
+    pub html: Option<Vec<u8>>,
+    pub rtf: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewItem {
     pub kind: String,
@@ -38,6 +44,8 @@ pub struct NewItem {
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub size_bytes: Option<i64>,
+    pub html: Option<Vec<u8>>,
+    pub rtf: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
