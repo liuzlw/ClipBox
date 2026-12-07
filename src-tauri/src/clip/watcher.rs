@@ -172,7 +172,7 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
             return Ok(());
         }
     };
-    if state.take_ignore(&payload.hash) {
+    if state.take_ignore(&payload.own_write_hash) {
         log_event(source.as_ref(), "skipped", "reason=own_write");
         return Ok(());
     }
@@ -180,7 +180,7 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
     // Encode once up front so the size limit applies to the stored PNG rather
     // than to the raw RGBA buffer (a 1080p+ screenshot is easily >10 MB raw).
     let image_png = match &payload.content {
-        Content::Text(_) => None,
+        Content::Text(_) | Content::Rich { .. } => None,
         Content::Image {
             width,
             height,
@@ -203,6 +203,14 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
 
     let (width, height, size_bytes) = match &payload.content {
         Content::Text(text) => (None, None, Some(text.len() as i64)),
+        Content::Rich { text, html, rtf } => (
+            None,
+            None,
+            Some(
+                (text.len() + html.as_ref().map_or(0, Vec::len) + rtf.as_ref().map_or(0, Vec::len))
+                    as i64,
+            ),
+        ),
         Content::Image { width, height, .. } => (
             Some(*width),
             Some(*height),
@@ -212,6 +220,12 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
 
     let stored_detail = match (&payload.content, image_png.as_ref()) {
         (Content::Text(text), _) => format!("kind=text bytes={}", text.len()),
+        (Content::Rich { text, html, rtf }, _) => format!(
+            "kind=rich text_bytes={} html_bytes={} rtf_bytes={}",
+            text.len(),
+            html.as_ref().map_or(0, Vec::len),
+            rtf.as_ref().map_or(0, Vec::len)
+        ),
         (Content::Image { width, height, .. }, Some(png)) => {
             format!("kind=image {width}x{height} png={}", png.len())
         }
@@ -223,23 +237,30 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
 
     let mut new_item = NewItem {
         kind: match &payload.content {
-            Content::Text(_) => "text".into(),
+            Content::Text(_) | Content::Rich { .. } => "text".into(),
             Content::Image { .. } => "image".into(),
         },
         content: match &payload.content {
             Content::Text(text) => Some(text.clone()),
+            Content::Rich { text, .. } => Some(text.clone()),
             Content::Image { .. } => None,
         },
         image_path: None,
         thumb_path: None,
-        hash: payload.hash.clone(),
+        hash: payload.dedupe_hash.clone(),
         source_app,
         source_title,
         width,
         height,
         size_bytes,
-        html: None,
-        rtf: None,
+        html: match &payload.content {
+            Content::Rich { html, .. } => html.clone(),
+            _ => None,
+        },
+        rtf: match &payload.content {
+            Content::Rich { rtf, .. } => rtf.clone(),
+            _ => None,
+        },
     };
 
     let mut created = Vec::new();
@@ -397,7 +418,8 @@ mod tests {
     fn payload_read_has_no_skip_line() {
         let outcome = clip::read::ReadOutcome::Payload(clip::read::Payload {
             content: Content::Text("secret".into()),
-            hash: "hash".into(),
+            dedupe_hash: "hash".into(),
+            own_write_hash: "hash".into(),
         });
 
         assert!(read_outcome_line(&outcome).is_none());
