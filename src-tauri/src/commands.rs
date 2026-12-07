@@ -114,10 +114,10 @@ pub fn toggle_pin(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
-        let current = db::repo::get(&connection, id)
+        let current = db::repo::pinned(&connection, id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在".to_string())?;
-        let next = !current.base.pinned;
+        let next = !current;
         db::repo::set_pinned(&connection, id, next).map_err(|e| e.to_string())?;
         next
     };
@@ -168,16 +168,16 @@ pub fn clear_all(app: AppHandle, state: State<'_, AppState>) -> Result<(), Strin
 
 #[tauri::command]
 pub fn copy_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let detail = {
+    let (detail, rich) = {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
-        db::repo::get(&connection, id)
+        db::repo::get_with_rich(&connection, id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在".to_string())?
     };
-    let prepared = paste::prepare(&state.data_dir, &detail)?;
+    let prepared = paste::prepare(&state.data_dir, &detail, &rich)?;
     let hash = prepared.hash.clone();
     state.remember_own_write(hash.clone());
     if let Err(error) = paste::write(prepared) {
@@ -187,13 +187,13 @@ pub fn copy_item(state: State<'_, AppState>, id: i64) -> Result<(), String> {
     Ok(())
 }
 
-fn merge_text_details(details: &[Option<ItemDetail>]) -> Result<(String, usize), String> {
+fn merge_text_rows(rows: &[Option<(String, Option<String>)>]) -> Result<(String, usize), String> {
     let mut texts = Vec::new();
-    for detail in details.iter().flatten() {
-        if detail.base.kind != "text" {
+    for (kind, content) in rows.iter().flatten() {
+        if kind != "text" {
             continue;
         }
-        if let Some(text) = detail.content.as_deref().filter(|text| !text.is_empty()) {
+        if let Some(text) = content.as_deref().filter(|text| !text.is_empty()) {
             texts.push(text);
         }
     }
@@ -209,16 +209,16 @@ pub fn copy_items(
     state: State<'_, AppState>,
     ids: Vec<i64>,
 ) -> Result<usize, String> {
-    let details = {
+    let rows = {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
         ids.iter()
-            .map(|id| db::repo::get(&connection, *id).map_err(|e| e.to_string()))
+            .map(|id| db::repo::get_text(&connection, *id).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, String>>()?
     };
-    let (text, count) = merge_text_details(&details)?;
+    let (text, count) = merge_text_rows(&rows)?;
     let record_text = text.clone();
     let prepared = paste::prepare_text(text);
     let hash = prepared.hash.clone();
@@ -274,16 +274,16 @@ pub fn paste_item(
     state: State<'_, AppState>,
     params: PasteParams,
 ) -> Result<PasteResult, String> {
-    let detail = {
+    let (detail, rich) = {
         let connection = state
             .db
             .lock()
             .map_err(|_| "db lock poisoned".to_string())?;
-        db::repo::get(&connection, params.id)
+        db::repo::get_with_rich(&connection, params.id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "条目不存在".to_string())?
     };
-    let prepared = paste::prepare(&state.data_dir, &detail)?;
+    let prepared = paste::prepare(&state.data_dir, &detail, &rich)?;
     let hash = prepared.hash.clone();
     state.remember_own_write(hash.clone());
     if let Err(error) = paste::write(prepared) {
@@ -566,64 +566,32 @@ mod tests {
         );
     }
 
-    fn detail(id: i64, kind: &str, content: Option<&str>) -> ItemDetail {
-        ItemDetail {
-            base: crate::db::model::ItemPreview {
-                id,
-                kind: kind.to_string(),
-                preview: String::new(),
-                thumb_path: None,
-                source_app: None,
-                source_title: None,
-                width: None,
-                height: None,
-                size_bytes: None,
-                pinned: false,
-                created_at: 0,
-                updated_at: 0,
-            },
-            content: content.map(str::to_string),
-            image_path: None,
-        }
+    fn text_row(kind: &str, content: Option<&str>) -> Option<(String, Option<String>)> {
+        Some((kind.to_string(), content.map(str::to_string)))
     }
 
     #[test]
-    fn merge_text_details_keeps_selection_order() {
-        let details = vec![
-            Some(detail(1, "text", Some("C"))),
-            Some(detail(2, "text", Some("A"))),
+    fn merge_text_rows_keeps_selection_order() {
+        let rows = vec![text_row("text", Some("C")), text_row("text", Some("A"))];
+        assert_eq!(merge_text_rows(&rows).unwrap(), ("C\nA".to_string(), 2));
+    }
+
+    #[test]
+    fn merge_text_rows_skips_images_missing_and_empty() {
+        let rows = vec![
+            text_row("text", Some("A")),
+            text_row("image", None),
+            None,
+            text_row("text", Some("")),
+            text_row("text", Some("B")),
         ];
-        assert_eq!(
-            merge_text_details(&details).unwrap(),
-            ("C\nA".to_string(), 2)
-        );
+        assert_eq!(merge_text_rows(&rows).unwrap(), ("A\nB".to_string(), 2));
     }
 
     #[test]
-    fn merge_text_details_skips_images_and_empty_text() {
-        let details = vec![
-            Some(detail(1, "text", Some("A"))),
-            Some(detail(2, "image", None)),
-            Some(detail(3, "text", Some(""))),
-            Some(detail(4, "text", Some("B"))),
-        ];
+    fn merge_text_rows_rejects_empty_selection() {
         assert_eq!(
-            merge_text_details(&details).unwrap(),
-            ("A\nB".to_string(), 2)
-        );
-    }
-
-    #[test]
-    fn merge_text_details_skips_missing_items() {
-        let details = vec![None, Some(detail(1, "text", Some("A")))];
-        assert_eq!(merge_text_details(&details).unwrap(), ("A".to_string(), 1));
-    }
-
-    #[test]
-    fn merge_text_details_rejects_empty_selection() {
-        let details = vec![None, Some(detail(2, "image", None))];
-        assert_eq!(
-            merge_text_details(&details).unwrap_err(),
+            merge_text_rows(&[None, text_row("image", None)]).unwrap_err(),
             "没有可合并的文本内容"
         );
     }

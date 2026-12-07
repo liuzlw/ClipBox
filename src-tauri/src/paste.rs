@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use crate::clip::hash::{hash_image, hash_text};
-use crate::db::model::ItemDetail;
+use crate::clip::hash::{hash_image, hash_rich, hash_text};
+use crate::db::model::{ItemDetail, ItemRich};
 use crate::storage;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -14,6 +14,11 @@ pub struct PasteResult {
 #[derive(Debug, Clone)]
 pub enum Prepared {
     Text(String),
+    Rich {
+        text: String,
+        html: Option<Vec<u8>>,
+        rtf: Option<Vec<u8>>,
+    },
     Image {
         width: u32,
         height: u32,
@@ -29,12 +34,27 @@ pub struct PreparedClipboard {
 
 /// Validates an item and computes its content hash without touching the
 /// clipboard, so callers can remember the own-write hash before mutating it.
-pub fn prepare(data_dir: &Path, detail: &ItemDetail) -> Result<PreparedClipboard, String> {
+pub fn prepare(
+    data_dir: &Path,
+    detail: &ItemDetail,
+    rich: &ItemRich,
+) -> Result<PreparedClipboard, String> {
     if detail.base.kind == "text" {
         let text = detail
             .content
             .clone()
             .ok_or_else(|| "文本内容缺失".to_string())?;
+        if rich.html.is_some() || rich.rtf.is_some() {
+            let hash = hash_rich(&text, rich.html.as_deref(), rich.rtf.as_deref());
+            return Ok(PreparedClipboard {
+                payload: Prepared::Rich {
+                    text,
+                    html: rich.html.clone(),
+                    rtf: rich.rtf.clone(),
+                },
+                hash,
+            });
+        }
         let hash = hash_text(&text);
         return Ok(PreparedClipboard {
             payload: Prepared::Text(text),
@@ -68,9 +88,19 @@ pub fn prepare_text(text: String) -> PreparedClipboard {
 }
 
 pub fn write(prepared: PreparedClipboard) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Prepared::Rich { text, html, rtf } = &prepared.payload {
+        return crate::clip::rich::write(text, html.as_deref(), rtf.as_deref());
+    }
+
     let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("打开剪贴板失败: {e}"))?;
     match prepared.payload {
         Prepared::Text(text) => {
+            clipboard
+                .set_text(text)
+                .map_err(|e| format!("写入剪贴板失败: {e}"))?;
+        }
+        Prepared::Rich { text, .. } => {
             clipboard
                 .set_text(text)
                 .map_err(|e| format!("写入剪贴板失败: {e}"))?;
@@ -211,7 +241,12 @@ mod tests {
     #[test]
     fn prepares_text_with_matching_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let prepared = prepare(dir.path(), &detail("text", Some("hello"), None)).unwrap();
+        let prepared = prepare(
+            dir.path(),
+            &detail("text", Some("hello"), None),
+            &ItemRich::default(),
+        )
+        .unwrap();
 
         match prepared.payload {
             Prepared::Text(text) => assert_eq!(text, "hello"),
@@ -223,7 +258,12 @@ mod tests {
     #[test]
     fn rejects_text_without_content() {
         let dir = tempfile::tempdir().unwrap();
-        let err = prepare(dir.path(), &detail("text", None, None)).unwrap_err();
+        let err = prepare(
+            dir.path(),
+            &detail("text", None, None),
+            &ItemRich::default(),
+        )
+        .unwrap_err();
         assert_eq!(err, "文本内容缺失");
     }
 
@@ -235,7 +275,7 @@ mod tests {
         let mut item = detail("image", None, Some(&image_rel));
         item.base.thumb_path = Some(thumb_rel);
 
-        let prepared = prepare(dir.path(), &item).unwrap();
+        let prepared = prepare(dir.path(), &item, &ItemRich::default()).unwrap();
         match prepared.payload {
             Prepared::Image {
                 width,
@@ -253,7 +293,12 @@ mod tests {
     #[test]
     fn rejects_image_without_path() {
         let dir = tempfile::tempdir().unwrap();
-        let err = prepare(dir.path(), &detail("image", None, None)).unwrap_err();
+        let err = prepare(
+            dir.path(),
+            &detail("image", None, None),
+            &ItemRich::default(),
+        )
+        .unwrap_err();
         assert_eq!(err, "图片文件缺失");
     }
 
@@ -265,5 +310,46 @@ mod tests {
             _ => panic!("expected text payload"),
         }
         assert_eq!(prepared.hash, hash_text("A\nB"));
+    }
+
+    #[test]
+    fn prepare_rich_text_uses_hash_rich() {
+        let dir = tempfile::tempdir().unwrap();
+        let detail = detail("text", Some("hello"), None);
+        let html = b"<b>hello</b>".to_vec();
+        let rtf = b"{\\rtf1 hello}".to_vec();
+        let rich = ItemRich {
+            html: Some(html.clone()),
+            rtf: Some(rtf.clone()),
+        };
+
+        let prepared = prepare(dir.path(), &detail, &rich).unwrap();
+
+        match &prepared.payload {
+            Prepared::Rich {
+                text,
+                html: h,
+                rtf: r,
+            } => {
+                assert_eq!(text, "hello");
+                assert_eq!(h.as_ref(), Some(&html));
+                assert_eq!(r.as_ref(), Some(&rtf));
+            }
+            _ => panic!("expected rich payload"),
+        }
+        assert_eq!(prepared.hash, hash_rich("hello", Some(&html), Some(&rtf)));
+    }
+
+    #[test]
+    fn prepare_plain_text_without_rich_formats_keeps_text_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let prepared = prepare(
+            dir.path(),
+            &detail("text", Some("hello"), None),
+            &ItemRich::default(),
+        )
+        .unwrap();
+        assert!(matches!(prepared.payload, Prepared::Text(_)));
+        assert_eq!(prepared.hash, hash_text("hello"));
     }
 }
