@@ -16,6 +16,26 @@ pub fn hash_image(width: u32, height: u32, rgba: &[u8]) -> String {
     hex(hasher.finalize())
 }
 
+pub fn hash_rich(text: &str, html: Option<&[u8]>, rtf: Option<&[u8]>) -> String {
+    fn part(hasher: &mut Sha256, value: Option<&[u8]>) {
+        match value {
+            Some(bytes) => {
+                hasher.update([1u8]);
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+            }
+            None => hasher.update([0u8]),
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"clipbox:rich\0");
+    part(&mut hasher, Some(text.as_bytes()));
+    part(&mut hasher, html);
+    part(&mut hasher, rtf);
+    hex(hasher.finalize())
+}
+
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
 
@@ -52,5 +72,21 @@ mod tests {
         let mut changed = buf48.clone();
         changed[0] = 255;
         assert_ne!(hash_image(2, 6, &buf48), hash_image(2, 6, &changed));
+    }
+
+    #[test]
+    fn rich_hash_is_deterministic_and_format_sensitive() {
+        let html = b"<b>x</b>";
+        let rtf = b"{\\rtf1 x}";
+        let base = hash_rich("hello", Some(html), Some(rtf));
+
+        assert_eq!(base, hash_rich("hello", Some(html), Some(rtf)));
+        assert_ne!(base, hash_rich("hello", Some(b"<b>y</b>"), Some(rtf)));
+        assert_ne!(base, hash_rich("hello", Some(html), None));
+        assert_ne!(
+            hash_rich("hello", None, None),
+            hash_rich("hello", Some(b""), None)
+        );
+        assert_ne!(hash_rich("a", None, None), hash_rich("b", None, None));
     }
 }
