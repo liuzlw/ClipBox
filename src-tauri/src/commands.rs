@@ -5,7 +5,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::clip::watcher;
 use crate::db::{
     self,
-    model::{ItemDetail, ItemPage, ListFilter, SourceCount, Stats},
+    model::{ItemDetail, ItemPage, ListFilter, NewItem, SourceCount, Stats},
 };
 use crate::paste::{self, PasteResult};
 use crate::settings::Settings;
@@ -204,7 +204,11 @@ fn merge_text_details(details: &[Option<ItemDetail>]) -> Result<(String, usize),
 }
 
 #[tauri::command]
-pub fn copy_items(state: State<'_, AppState>, ids: Vec<i64>) -> Result<usize, String> {
+pub fn copy_items(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+) -> Result<usize, String> {
     let details = {
         let connection = state
             .db
@@ -215,6 +219,7 @@ pub fn copy_items(state: State<'_, AppState>, ids: Vec<i64>) -> Result<usize, St
             .collect::<Result<Vec<_>, String>>()?
     };
     let (text, count) = merge_text_details(&details)?;
+    let record_text = text.clone();
     let prepared = paste::prepare_text(text);
     let hash = prepared.hash.clone();
     state.remember_own_write(hash.clone());
@@ -222,7 +227,43 @@ pub fn copy_items(state: State<'_, AppState>, ids: Vec<i64>) -> Result<usize, St
         state.forget_own_write(&hash);
         return Err(error);
     }
+
+    // The merged text is new content that exists nowhere else in the history,
+    // so record it explicitly. The own-write hash registered above keeps the
+    // watcher from inserting a duplicate of this same clipboard write.
+    let stored = match state.db.lock() {
+        Ok(connection) => store_merged_text(&connection, &record_text, &hash, crate::now_ms())
+            .map_err(|error| error.to_string()),
+        Err(_) => Err("db lock poisoned".to_string()),
+    };
+    match stored {
+        Ok(_) => {
+            let _ = app.emit("items://changed", serde_json::json!({ "reason": "insert" }));
+        }
+        Err(error) => watcher::emit_storage_error(&app, &format!("合并记录失败: {error}")),
+    }
     Ok(count)
+}
+
+fn store_merged_text(
+    conn: &rusqlite::Connection,
+    text: &str,
+    hash: &str,
+    now: i64,
+) -> rusqlite::Result<i64> {
+    let item = NewItem {
+        kind: "text".into(),
+        content: Some(text.to_string()),
+        image_path: None,
+        thumb_path: None,
+        hash: hash.to_string(),
+        source_app: Some("ClipBox".into()),
+        source_title: None,
+        width: None,
+        height: None,
+        size_bytes: Some(text.len() as i64),
+    };
+    db::repo::upsert(conn, &item, now)
 }
 
 #[tauri::command]
@@ -583,5 +624,36 @@ mod tests {
             merge_text_details(&details).unwrap_err(),
             "没有可合并的文本内容"
         );
+    }
+
+    #[test]
+    fn store_merged_text_inserts_a_clipbox_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("test.db")).unwrap();
+        let text = "A\nB";
+        let hash = crate::clip::hash::hash_text(text);
+
+        let id = store_merged_text(&conn, text, &hash, 1234).unwrap();
+
+        let row = db::repo::get(&conn, id).unwrap().unwrap();
+        assert_eq!(row.base.kind, "text");
+        assert_eq!(row.content.as_deref(), Some(text));
+        assert_eq!(row.base.source_app.as_deref(), Some("ClipBox"));
+        assert_eq!(row.base.size_bytes, Some(3));
+        assert_eq!(row.base.updated_at, 1234);
+    }
+
+    #[test]
+    fn store_merged_text_bumps_an_existing_duplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&dir.path().join("test.db")).unwrap();
+        let hash = crate::clip::hash::hash_text("A");
+
+        let first = store_merged_text(&conn, "A", &hash, 1000).unwrap();
+        let second = store_merged_text(&conn, "A", &hash, 2000).unwrap();
+
+        assert_eq!(first, second);
+        let row = db::repo::get(&conn, second).unwrap().unwrap();
+        assert_eq!(row.base.updated_at, 2000);
     }
 }

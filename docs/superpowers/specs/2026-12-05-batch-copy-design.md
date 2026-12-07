@@ -12,6 +12,7 @@
 - 主窗口列表每条前面增加复选框，可多选。
 - 勾选顺序即拼接顺序；文本条目之间用一个换行符 `\n` 连接（无结尾换行）。
 - 点击「合并复制」后，合并结果写入系统剪贴板，并提示「已合并复制 N 条」。
+- 合并结果同时作为一条新的文本记录出现在历史中（来源显示 ClipBox），便于再次查找和复制。
 - 只支持文本条目；图片条目的复选框禁用并提示原因。
 - 热键面板、`paste_item`、单击即贴行为完全不变。
 
@@ -72,7 +73,7 @@
 |---|---|
 | 参数 | `{ ids: number[] }`，顺序即拼接顺序 |
 | 返回 | `number`（实际参与合并的文本条数） |
-| 流程 | DB 锁内按 `ids` 顺序 `repo::get`；跳过不存在、非文本、内容为空的条目；用 `\n` 连接；结果为空则返回错误；`hash_text` 后 `remember_own_write`；`paste::write` 写入剪贴板；失败时 `forget_own_write` |
+| 流程 | DB 锁内按 `ids` 顺序 `repo::get`；跳过不存在、非文本、内容为空的条目；用 `\n` 连接；结果为空则返回错误；`hash_text` 后 `remember_own_write`；`paste::write` 写入剪贴板；失败时 `forget_own_write`。写入成功后以同一 hash 显式 `upsert` 一条 `source_app="ClipBox"` 的文本记录并广播 `items://changed`（自有写入登记避免监听器重复插入）；记录失败通过 `storage://error` 通知，但剪贴板写入仍视为成功 |
 | 注册 | `lib.rs` 的 `generate_handler!` |
 | 前端封装 | `src/lib/ipc.ts`：`copyItems: (ids: number[]) => call<number>("copy_items", { ids })` |
 
