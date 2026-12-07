@@ -44,14 +44,12 @@ pub fn prepare(
             .content
             .clone()
             .ok_or_else(|| "文本内容缺失".to_string())?;
-        if rich.html.is_some() || rich.rtf.is_some() {
-            let hash = hash_rich(&text, rich.html.as_deref(), rich.rtf.as_deref());
+        let html = rich.html.clone().filter(|bytes| !bytes.is_empty());
+        let rtf = rich.rtf.clone().filter(|bytes| !bytes.is_empty());
+        if html.is_some() || rtf.is_some() {
+            let hash = hash_rich(&text, html.as_deref(), rtf.as_deref());
             return Ok(PreparedClipboard {
-                payload: Prepared::Rich {
-                    text,
-                    html: rich.html.clone(),
-                    rtf: rich.rtf.clone(),
-                },
+                payload: Prepared::Rich { text, html, rtf },
                 hash,
             });
         }
@@ -349,6 +347,18 @@ mod tests {
             &ItemRich::default(),
         )
         .unwrap();
+        assert!(matches!(prepared.payload, Prepared::Text(_)));
+        assert_eq!(prepared.hash, hash_text("hello"));
+    }
+
+    #[test]
+    fn prepare_ignores_empty_rich_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let rich = ItemRich {
+            html: Some(Vec::new()),
+            rtf: Some(Vec::new()),
+        };
+        let prepared = prepare(dir.path(), &detail("text", Some("hello"), None), &rich).unwrap();
         assert!(matches!(prepared.payload, Prepared::Text(_)));
         assert_eq!(prepared.hash, hash_text("hello"));
     }

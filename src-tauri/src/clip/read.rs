@@ -24,9 +24,11 @@ pub struct Payload {
 
 pub const MAX_RICH_BYTES: usize = 16 * 1024 * 1024;
 
-/// Chooses between a rich and a plain text payload. Rich formats over the
-/// limit degrade to plain text so the item is never lost.
+/// Chooses between a rich and a plain text payload. Empty or over-limit rich
+/// formats degrade to plain text so the item is never lost.
 pub fn text_content(text: String, html: Option<Vec<u8>>, rtf: Option<Vec<u8>>) -> Content {
+    let html = html.filter(|bytes| !bytes.is_empty());
+    let rtf = rtf.filter(|bytes| !bytes.is_empty());
     let rich_bytes = html.as_ref().map_or(0, Vec::len) + rtf.as_ref().map_or(0, Vec::len);
     if (html.is_some() || rtf.is_some()) && rich_bytes <= MAX_RICH_BYTES {
         Content::Rich { text, html, rtf }
@@ -253,5 +255,23 @@ mod tests {
             text_content("hello".into(), None, None),
             Content::Text(_)
         ));
+    }
+
+    #[test]
+    fn text_content_ignores_empty_rich_formats() {
+        assert!(matches!(
+            text_content("hello".into(), Some(Vec::new()), None),
+            Content::Text(_)
+        ));
+        assert!(matches!(
+            text_content("hello".into(), Some(Vec::new()), Some(Vec::new())),
+            Content::Text(_)
+        ));
+    }
+
+    #[test]
+    fn text_content_accepts_rich_at_exact_limit() {
+        let content = text_content("hello".into(), Some(vec![0u8; MAX_RICH_BYTES]), None);
+        assert!(matches!(content, Content::Rich { .. }));
     }
 }

@@ -14,7 +14,7 @@ pub struct RichSnapshot {
 
 pub fn canonical_html(raw: &[u8]) -> Vec<u8> {
     match end_html(raw) {
-        Some(end) if end <= raw.len() => raw[..end].to_vec(),
+        Some((end, digits_end)) if end >= digits_end && end <= raw.len() => raw[..end].to_vec(),
         _ => truncate_at_nul(raw),
     }
 }
@@ -32,22 +32,25 @@ fn truncate_at_nul(raw: &[u8]) -> Vec<u8> {
 
 /// Parses the `EndHTML:` offset from the ASCII CF_HTML header. Only the first
 /// kilobyte is scanned; the fragment after it may contain arbitrary bytes.
-fn end_html(raw: &[u8]) -> Option<usize> {
+/// Returns the offset and the position just past its digits, so callers can
+/// reject values that point inside the header (for example a `0` sentinel).
+fn end_html(raw: &[u8]) -> Option<(usize, usize)> {
     let window = &raw[..raw.len().min(1024)];
     let key = b"EndHTML:";
     let start = window.windows(key.len()).position(|part| part == key)?;
-    let digits = &window[start + key.len()..];
+    let digits_start = start + key.len();
+    let digits = &window[digits_start..];
     let mut value = 0usize;
-    let mut found = false;
+    let mut count = 0usize;
     for byte in digits {
         if byte.is_ascii_digit() {
             value = value.checked_mul(10)?.checked_add((byte - b'0') as usize)?;
-            found = true;
+            count += 1;
         } else {
             break;
         }
     }
-    found.then_some(value)
+    (count > 0).then_some((value, digits_start + count))
 }
 
 #[cfg(windows)]
@@ -74,8 +77,12 @@ mod platform {
         open_clipboard()?;
         let result = (|| -> Result<RichSnapshot, String> {
             let text = read_text()?;
-            let html = read_format(w!("HTML Format")).map(|raw| canonical_html(&raw));
-            let rtf = read_format(w!("Rich Text Format")).map(|raw| canonical_rtf(&raw));
+            let html = read_format(w!("HTML Format"))
+                .map(|raw| canonical_html(&raw))
+                .filter(|bytes| !bytes.is_empty());
+            let rtf = read_format(w!("Rich Text Format"))
+                .map(|raw| canonical_rtf(&raw))
+                .filter(|bytes| !bytes.is_empty());
             Ok(RichSnapshot { text, html, rtf })
         })();
         // SAFETY: the clipboard was opened above.
@@ -330,6 +337,54 @@ mod tests {
     fn canonical_html_falls_back_to_first_nul() {
         let raw = b"no-header<b>x</b>\0padding";
         assert_eq!(canonical_html(raw), b"no-header<b>x</b>");
+    }
+
+    #[test]
+    fn canonical_html_rejects_placeholder_endhtml() {
+        let raw = b"Version:0.9\r\nEndHTML:0000000000\r\n<html>x</html>\0padding";
+        assert_eq!(
+            canonical_html(raw),
+            b"Version:0.9\r\nEndHTML:0000000000\r\n<html>x</html>"
+        );
+    }
+
+    #[test]
+    fn canonical_html_rejects_endhtml_inside_header() {
+        let raw = b"Version:0.9\r\nEndHTML:0000000008\r\n<html>x</html>\0padding";
+        assert_eq!(
+            canonical_html(raw),
+            b"Version:0.9\r\nEndHTML:0000000008\r\n<html>x</html>"
+        );
+    }
+
+    #[test]
+    fn canonical_html_rejects_out_of_range_endhtml() {
+        let raw = b"Version:0.9\r\nEndHTML:0000009999\r\n<html>x</html>\0padding";
+        assert_eq!(
+            canonical_html(raw),
+            b"Version:0.9\r\nEndHTML:0000009999\r\n<html>x</html>"
+        );
+    }
+
+    #[test]
+    fn canonical_html_is_stable_across_write_and_read() {
+        for raw in [
+            &b"no-header<b>x</b>\0padding"[..],
+            &b"Version:0.9\r\nEndHTML:0000000030\r\n<b>x</b>\0padding"[..],
+        ] {
+            let canonical = canonical_html(raw);
+            let mut written = canonical.clone();
+            written.push(0);
+            assert_eq!(canonical_html(&written), canonical);
+        }
+    }
+
+    #[test]
+    fn canonical_rtf_is_stable_across_write_and_read() {
+        let canonical = canonical_rtf(b"{\\rtf1 x}\0padding");
+        let mut written = canonical.clone();
+        written.push(0);
+        assert_eq!(canonical_rtf(&written), canonical);
     }
 
     #[test]
