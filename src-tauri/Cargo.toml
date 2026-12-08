@@ -1,6 +1,6 @@
 [package]
 name = "clipbox"
-version = "0.2.4"
+version = "0.2.5"
 description = "ClipBox — 本地剪贴板历史工具"
 authors = ["ClipBox"]
 license = "MIT"
