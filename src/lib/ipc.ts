@@ -26,6 +26,7 @@ export const api = {
   listItems: (params: ListParams) => call<ItemPage>("list_items", { params }),
   getItem: (id: number) => call<ItemDetail | null>("get_item", { id }),
   togglePin: (id: number) => call<boolean>("toggle_pin", { id }),
+  toggleTop: (id: number) => call<boolean>("toggle_top", { id }),
   deleteItem: (id: number) => call<void>("delete_item", { id }),
   clearAll: () => call<void>("clear_all"),
   copyItem: (id: number) => call<void>("copy_item", { id }),

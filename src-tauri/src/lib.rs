@@ -36,10 +36,15 @@ fn purge_data_dir(data_dir: &Path) -> bool {
         let name = name.to_string_lossy();
         let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
         let is_critical = !is_dir && name.starts_with("clipboard.db");
+        let is_config = !is_dir
+            && matches!(
+                name.as_ref(),
+                "config.json" | "config.json.bak" | "config.json.tmp"
+            );
         let should_purge = if is_dir {
             matches!(name.as_ref(), "images" | "thumbs" | "logs")
         } else {
-            is_critical || matches!(name.as_ref(), "config.json" | "purge.flag")
+            is_critical || is_config || name == "purge.flag"
         };
         if should_purge {
             let path = entry.path();
@@ -96,6 +101,8 @@ mod purge_tests {
         std::fs::create_dir_all(root.join("other")).unwrap();
         std::fs::write(root.join("other/keep.bin"), b"keep").unwrap();
         std::fs::write(root.join("config.json"), b"{}").unwrap();
+        std::fs::write(root.join("config.json.bak"), b"old config").unwrap();
+        std::fs::write(root.join("config.json.tmp"), b"tmp").unwrap();
         std::fs::write(root.join("purge.flag"), b"purge").unwrap();
         std::fs::write(root.join("keep.txt"), b"keep").unwrap();
 
@@ -112,6 +119,8 @@ mod purge_tests {
         assert!(!root.join("thumbs").exists());
         assert!(!root.join("logs").exists());
         assert!(!root.join("config.json").exists());
+        assert!(!root.join("config.json.bak").exists());
+        assert!(!root.join("config.json.tmp").exists());
         assert!(!root.join("purge.flag").exists());
     }
 }
@@ -198,6 +207,7 @@ pub fn run() {
             commands::list_items,
             commands::get_item,
             commands::toggle_pin,
+            commands::toggle_top,
             commands::delete_item,
             commands::clear_all,
             commands::copy_item,

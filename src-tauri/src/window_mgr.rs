@@ -139,6 +139,15 @@ fn monitor_at(app: &AppHandle, cursor: PhysicalPosition<f64>) -> Option<tauri::M
         .or_else(|| app.primary_monitor().ok().flatten())
 }
 
+/// A focused element covering more than three quarters of the work area in
+/// both dimensions (for example a provider exposing the whole window) is not
+/// a usable caret anchor; the panel centers instead.
+fn anchor_is_usable(anchor: caret::FocusAnchor, work_size: PhysicalSize<u32>) -> bool {
+    let work_width = work_size.width as u64;
+    let work_height = work_size.height as u64;
+    !((anchor.width as u64 * 4 > work_width * 3) && (anchor.height as u64 * 4 > work_height * 3))
+}
+
 pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
     let Some(panel) = app.get_webview_window("panel") else {
         return Ok(());
@@ -151,10 +160,12 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
     // Capture the paste target now, on the main thread; the caret lookup may
     // block on UI Automation and must not run on the event loop.
     if let Some(state) = app.try_state::<AppState>() {
-        state.set_prev_hwnd(paste::current_foreground());
+        // Do not overwrite the paste target while another show is still
+        // resolving its anchor; the pending show owns prev_hwnd.
         if !state.begin_panel_show() {
             return Ok(());
         }
+        state.set_prev_hwnd(paste::current_foreground());
     }
 
     let worker_app = app.clone();
@@ -194,13 +205,6 @@ fn finalize_show_panel(app: &AppHandle, probe: caret::AnchorProbe) -> tauri::Res
         }
     };
     let anchor = probe.anchor;
-    let anchor_point = anchor
-        .map(|anchor| PhysicalPosition::new(anchor.x as f64, anchor.bottom as f64))
-        .unwrap_or(cursor);
-    let Some(monitor) = monitor_at(app, anchor_point) else {
-        logging::line("panel show failed reason=no_monitor");
-        return Ok(());
-    };
 
     // Normalize the panel size to the target monitor's DPI, falling back to the
     // configured logical size when the physical size is not yet meaningful.
@@ -222,27 +226,41 @@ fn finalize_show_panel(app: &AppHandle, probe: caret::AnchorProbe) -> tauri::Res
     let logical_width = if logical.width > 0.0 {
         logical.width
     } else {
-        520.0
+        440.0
     };
     let logical_height = if logical.height > 0.0 {
         logical.height
     } else {
         420.0
     };
+
+    // The anchor chooses the monitor for "near" placement. When the anchor is
+    // missing or unusable, center on the monitor under the mouse, as specified
+    // for the fallback path.
+    let anchor_point = anchor
+        .map(|anchor| PhysicalPosition::new(anchor.x as f64, anchor.bottom as f64))
+        .unwrap_or(cursor);
+    let anchor_monitor = monitor_at(app, anchor_point);
+    let usable_anchor = anchor.filter(|anchor| {
+        anchor_monitor
+            .as_ref()
+            .is_some_and(|monitor| anchor_is_usable(*anchor, monitor.work_area().size))
+    });
+    let monitor_point = if usable_anchor.is_some() {
+        anchor_point
+    } else {
+        cursor
+    };
+    let Some(monitor) = monitor_at(app, monitor_point) else {
+        logging::line("panel show failed reason=no_monitor");
+        return Ok(());
+    };
+
     let monitor_scale = monitor.scale_factor();
     let target = LogicalSize::new(logical_width, logical_height).to_physical::<u32>(monitor_scale);
 
     let work = monitor.work_area();
     let gap = (8.0 * monitor_scale).round() as i32;
-    let work_width = work.size.width as u64;
-    let work_height = work.size.height as u64;
-    // Whole-window UIA results (e.g. an app exposing its top-level window as the
-    // focused element) are larger than three quarters of the work area; treat
-    // them as unusable and fall back to centering.
-    let usable_anchor = anchor.filter(|anchor| {
-        !((anchor.width as u64 * 4 > work_width * 3)
-            && (anchor.height as u64 * 4 > work_height * 3))
-    });
     let (mode, reason, position) = match usable_anchor {
         Some(anchor) => (
             "near",
@@ -263,6 +281,12 @@ fn finalize_show_panel(app: &AppHandle, probe: caret::AnchorProbe) -> tauri::Res
     if let Err(error) = panel.show() {
         logging::line(&format!("panel show failed stage=show error={error}"));
         return Err(error);
+    }
+    // Moving a window between monitors with different DPI can make the runtime
+    // apply Windows' suggested rectangle, overriding the requested position;
+    // re-assert it after showing so the panel still lands at the caret.
+    if let Err(error) = panel.set_position(position) {
+        logging::line(&format!("panel reposition after show failed: {error}"));
     }
     if let Err(error) = panel.set_focus() {
         logging::line(&format!("panel show failed stage=focus error={error}"));
@@ -567,5 +591,40 @@ mod tests {
             8,
         );
         assert_eq!(position, PhysicalPosition::new(-1920, -100));
+    }
+
+    #[test]
+    fn oversized_anchor_is_unusable_for_near_placement() {
+        let work = PhysicalSize::new(1920, 1040);
+        let caret = caret::FocusAnchor {
+            x: 10,
+            top: 20,
+            bottom: 40,
+            width: 2,
+            height: 20,
+        };
+        assert!(anchor_is_usable(caret, work));
+
+        let whole_window = caret::FocusAnchor {
+            x: 0,
+            top: 0,
+            bottom: 1040,
+            width: 1920,
+            height: 1040,
+        };
+        assert!(!anchor_is_usable(whole_window, work));
+    }
+
+    #[test]
+    fn wide_but_short_anchor_stays_usable() {
+        let work = PhysicalSize::new(1920, 1040);
+        let wide_editor = caret::FocusAnchor {
+            x: 0,
+            top: 100,
+            bottom: 700,
+            width: 1920,
+            height: 600,
+        };
+        assert!(anchor_is_usable(wide_editor, work));
     }
 }

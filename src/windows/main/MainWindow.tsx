@@ -164,6 +164,18 @@ export function MainWindow() {
     [reload, showToast],
   );
 
+  const toggleTop = useCallback(
+    async (item: ItemPreview) => {
+      try {
+        await api.toggleTop(item.id);
+        await reload();
+      } catch (error) {
+        showToast(String(error));
+      }
+    },
+    [reload, showToast],
+  );
+
   const deleteItem = useCallback(
     async (id: number) => {
       try {
@@ -217,6 +229,10 @@ export function MainWindow() {
   const actions: MenuAction[] = menu
     ? [
         { label: "复制", onClick: () => void copyItem(menu.item) },
+        {
+          label: menu.item.topped ? "取消置顶" : "置顶",
+          onClick: () => void toggleTop(menu.item),
+        },
         {
           label: menu.item.pinned ? "取消收藏" : "收藏",
           onClick: () => void togglePin(menu.item),
@@ -319,6 +335,7 @@ export function MainWindow() {
           checkedIds={checkedIds}
           onSelect={setSelectedId}
           onToggleCheck={toggleCheck}
+          onToggleTop={(item) => void toggleTop(item)}
           onOpen={(item) => void copyItem(item)}
           onContextMenu={(event, item) => {
             event.preventDefault();

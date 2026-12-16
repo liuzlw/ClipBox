@@ -13,6 +13,7 @@ export interface ItemPreview {
   height: number | null;
   sizeBytes: number | null;
   pinned: boolean;
+  topped: boolean;
   createdAt: number;
   updatedAt: number;
 }

@@ -228,6 +228,7 @@ mod tests {
                 height: None,
                 size_bytes: None,
                 pinned: false,
+                topped: false,
                 created_at: 0,
                 updated_at: 0,
             },

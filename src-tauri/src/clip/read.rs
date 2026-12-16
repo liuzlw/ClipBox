@@ -24,6 +24,9 @@ pub struct Payload {
 
 pub const MAX_RICH_BYTES: usize = 16 * 1024 * 1024;
 
+/// Largest plain-text payload accepted from the clipboard, in UTF-8 bytes.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
 /// Chooses between a rich and a plain text payload. Empty or over-limit rich
 /// formats degrade to plain text so the item is never lost.
 pub fn text_content(text: String, html: Option<Vec<u8>>, rtf: Option<Vec<u8>>) -> Content {

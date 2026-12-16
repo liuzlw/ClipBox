@@ -16,6 +16,8 @@ export function DetailOverlay({
 }) {
   const [detail, setDetail] = useState<ItemDetail | null | undefined>(undefined);
   const [imageFailed, setImageFailed] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadToken, setReloadToken] = useState(0);
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
@@ -27,6 +29,7 @@ export function DetailOverlay({
   useEffect(() => {
     setDetail(undefined);
     setImageFailed(false);
+    setLoadError(null);
     let active = true;
     api
       .getItem(item.id)
@@ -34,12 +37,12 @@ export function DetailOverlay({
         if (active) setDetail(next);
       })
       .catch((error) => {
-        if (active) onToast(String(error));
+        if (active) setLoadError(String(error));
       });
     return () => {
       active = false;
     };
-  }, [item.id, onToast]);
+  }, [item.id, reloadToken]);
 
   useEffect(() => {
     const previous =
@@ -111,7 +114,18 @@ export function DetailOverlay({
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto p-4">
-          {detail === undefined ? (
+          {loadError ? (
+            <div className="flex flex-col items-start gap-2">
+              <p className="text-sm text-red-500">加载失败：{loadError}</p>
+              <button
+                type="button"
+                onClick={() => setReloadToken((value) => value + 1)}
+                className="rounded-lg border border-[var(--border)] px-3 py-1 text-sm hover:bg-[var(--hover)]"
+              >
+                重试
+              </button>
+            </div>
+          ) : detail === undefined ? (
             <p className="text-sm text-[var(--muted)]">加载中…</p>
           ) : detail === null ? (
             <p className="text-sm text-[var(--muted)]">条目已删除或已被清理</p>

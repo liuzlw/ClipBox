@@ -162,7 +162,7 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         return Ok(());
     }
 
-    let outcome = clip::read::read(1024 * 1024)?;
+    let outcome = clip::read::read(clip::read::MAX_TEXT_BYTES)?;
     let payload = match outcome {
         clip::read::ReadOutcome::Payload(payload) => payload,
         outcome => {

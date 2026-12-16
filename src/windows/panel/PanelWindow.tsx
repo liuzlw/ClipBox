@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Search, Star, Trash2 } from "lucide-react";
+import { Pin, Search, Star, Trash2 } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { moveIndex } from "../../lib/nav";
+import { isPanelDeleteKey } from "../../lib/panelKeys";
 import { friendlySource, relativeTime } from "../../lib/format";
 import type { ItemPreview } from "../../lib/types";
 import { useItems } from "../../hooks/useItems";
@@ -157,6 +158,22 @@ export function PanelWindow() {
     [favorites.reload, recent.reload, showToast],
   );
 
+  const toggleTop = useCallback(
+    async (item: ItemPreview | undefined) => {
+      if (!item || actingRef.current) return;
+      actingRef.current = true;
+      try {
+        await api.toggleTop(item.id);
+        await Promise.all([favorites.reload(), recent.reload()]);
+      } catch (error) {
+        showToast(String(error));
+      } finally {
+        actingRef.current = false;
+      }
+    },
+    [favorites.reload, recent.reload, showToast],
+  );
+
   const remove = useCallback(
     async (item: ItemPreview | undefined) => {
       if (!item || actingRef.current) return;
@@ -182,13 +199,18 @@ export function PanelWindow() {
       const target = event.target as HTMLElement;
       const typing =
         target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
-      if (typing && event.key === "Backspace" && query.length > 0) return;
+      const deleteIntent = isPanelDeleteKey(event.key, typing, query.length > 0);
+      // Backspace/Delete inside a non-empty search box must stay a text edit.
+      if ((event.key === "Delete" || event.key === "Backspace") && !deleteIntent) {
+        return;
+      }
+      const favoriteShortcut =
+        (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d";
+      const topShortcut =
+        (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "p";
 
       const actionable =
-        event.key === "Enter" ||
-        event.key === "Delete" ||
-        event.key === "Backspace" ||
-        ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d");
+        event.key === "Enter" || deleteIntent || favoriteShortcut || topShortcut;
       if (actionable && listBusy) {
         event.preventDefault();
         return;
@@ -226,12 +248,15 @@ export function PanelWindow() {
       } else if (event.key === "Escape") {
         event.preventDefault();
         void api.hidePanel();
-      } else if (event.key === "Delete" || event.key === "Backspace") {
+      } else if (deleteIntent) {
         event.preventDefault();
         void remove(selectedItem);
-      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "d") {
+      } else if (favoriteShortcut) {
         event.preventDefault();
         void togglePin(selectedItem);
+      } else if (topShortcut) {
+        event.preventDefault();
+        void toggleTop(selectedItem);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -245,6 +270,7 @@ export function PanelWindow() {
     useItem,
     copyItem,
     togglePin,
+    toggleTop,
     remove,
   ]);
 
@@ -294,8 +320,13 @@ export function PanelWindow() {
                 >
                   <Thumb item={item} className="h-16 w-full" />
                   <span className="truncate text-xs">{item.preview}</span>
-                  <span className="truncate text-[10px] text-[var(--muted)]">
-                    {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
+                  <span className="flex min-w-0 items-center gap-1 text-[10px] text-[var(--muted)]">
+                    {item.topped && (
+                      <Pin size={10} className="shrink-0 fill-current text-[var(--accent)]" />
+                    )}
+                    <span className="min-w-0 truncate">
+                      {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
+                    </span>
                   </span>
                 </button>
               ))}
@@ -342,9 +373,14 @@ export function PanelWindow() {
                     {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
                   </span>
                 </span>
-                {item.pinned && (
-                  <Star size={12} className="shrink-0 fill-amber-400 text-amber-500" />
-                )}
+                <span className="flex shrink-0 items-center gap-1">
+                  {item.topped && (
+                    <Pin size={12} className="fill-current text-[var(--accent)]" />
+                  )}
+                  {item.pinned && (
+                    <Star size={12} className="fill-amber-400 text-amber-500" />
+                  )}
+                </span>
               </button>
             ))}
           </div>
@@ -355,9 +391,23 @@ export function PanelWindow() {
         <span>↑↓ 选择 · 单击/Enter 粘贴 · Ctrl+Enter 复制</span>
         <span className="flex items-center gap-3">
           <button
+            onClick={() => void toggleTop(selectedItem)}
+            title={selectedItem?.topped ? "取消置顶（Ctrl+P）" : "置顶（Ctrl+P）"}
+            aria-label={selectedItem?.topped ? "取消置顶" : "置顶"}
+            aria-pressed={selectedItem?.topped ?? false}
+            className={`hover:text-[var(--text)] ${
+              selectedItem?.topped ? "text-[var(--accent)]" : ""
+            }`}
+          >
+            <Pin size={13} />
+          </button>
+          <button
             onClick={() => void togglePin(selectedItem)}
-            title="收藏"
-            className="hover:text-[var(--text)]"
+            title={selectedItem?.pinned ? "取消收藏（Ctrl+D）" : "收藏（Ctrl+D）"}
+            aria-label={selectedItem?.pinned ? "取消收藏" : "收藏"}
+            className={`hover:text-[var(--text)] ${
+              selectedItem?.pinned ? "text-amber-500" : ""
+            }`}
           >
             <Star size={13} />
           </button>

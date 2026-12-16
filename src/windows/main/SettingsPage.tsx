@@ -122,6 +122,8 @@ export function SettingsPage({
       applyTheme(saved.theme);
       if (payload.autostart !== undefined && saved.autostart !== payload.autostart) {
         notify("开机自启设置失败，已恢复原设置");
+      } else if (saved.hotkeyConflict) {
+        notify(`设置已保存，但热键 ${saved.hotkeyConflict} 仍不可用`);
       } else {
         notify("设置已保存");
       }

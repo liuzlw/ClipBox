@@ -13,6 +13,7 @@ pub struct ItemPreview {
     pub height: Option<u32>,
     pub size_bytes: Option<i64>,
     pub pinned: bool,
+    pub topped: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }

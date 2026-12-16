@@ -46,14 +46,14 @@
 
 | 编号 | 功能 | 验收要点 |
 |---|---|---|
-| F1 | 自动记录 | 监听系统剪贴板；有文本记文本（若剪贴板同时提供 HTML/RTF，规范化后合计 ≤16 MiB 时一并保存，超出只保留纯文本），无文本时读图片；相同内容去重置顶；记录来源应用与时间 |
-| F2 | 热键面板 | `Ctrl+Shift+V` 在鼠标所在屏幕居中弹出；单击条目或 `Enter` 使用、`↑↓` 选择、`Ctrl+Enter` 仅复制、`Ctrl+D` 收藏、`Delete` 删除、`Esc` 关闭；失焦自动隐藏；自动聚焦搜索框 |
-| F3 | 主窗口 | 两栏布局：左侧「全部 / 文本 / 图片 / 收藏 / 来源应用」，右侧历史列表；单击选中、双击复制到剪贴板、复选框多选后合并复制（按勾选顺序以换行拼接，仅文本）、右键菜单；支持分页/无限滚动 |
+| F1 | 自动记录 | 监听系统剪贴板；有文本记文本（若剪贴板同时提供 HTML/RTF，规范化后合计 ≤16 MiB 时一并保存，超出只保留纯文本），无文本时读图片；相同内容去重并更新时间；记录来源应用与时间 |
+| F2 | 热键面板 | `Ctrl+Shift+V` 在锚点附近弹出（取不到时鼠标所在屏幕居中）；单击条目或 `Enter` 使用、`↑↓` 选择、`Ctrl+Enter` 仅复制、`Ctrl+D` 收藏、`Ctrl+P` 置顶、`Delete` 删除、`Esc` 关闭；失焦自动隐藏；自动聚焦搜索框 |
+| F3 | 主窗口 | 两栏布局：左侧「全部 / 文本 / 图片 / 收藏 / 来源应用」，右侧历史列表；单击选中、双击复制到剪贴板、复选框多选后合并复制（按勾选顺序以换行拼接，仅文本）、行尾置顶按钮与右键菜单；支持分页/无限滚动 |
 | F4 | 搜索 | 面板与主窗口共用；对文本内容 `LIKE` 即时过滤（150ms 去抖）；图片可通过来源应用与时间筛选 |
-| F5 | 收藏置顶 | 收藏项固定在列表顶部，永不自动清理；面板顶部单独展示「收藏」区 |
+| F5 | 收藏置顶 | 收藏项固定在列表顶部，永不自动清理；面板顶部单独展示「收藏」区。另提供独立的「置顶」状态：可同时置顶多项，置顶项排在收藏项之后、普通项之前，仍参与自动清理 |
 | F6 | 删除 / 清空 | 单条删除立即生效；清空全部需二次确认；同步删除图片文件 |
 | F7 | 敏感保护 | ① 尊重 Windows 剪贴板隐私格式；② 应用黑名单；③ 托盘一键「暂停记录」 |
-| F8 | 自动清理 | 启动时与插入后（60s 节流）清理超出条数/天数的非收藏条目，并删除对应图片文件 |
+| F8 | 自动清理 | 启动时与插入后（60s 节流）清理超出条数/天数的非收藏条目（置顶项不豁免），并删除对应图片文件 |
 | F9 | 托盘 | 左键单击打开主窗口；右键菜单：打开面板、暂停记录（可勾选）、设置、退出 |
 | F10 | 开机自启 | 设置开关，默认关闭；开机后静默驻留托盘，不弹窗 |
 | F11 | 设置页 | 热键、自动粘贴、保留条数、保留天数、图片上限、黑名单、开机自启、主题、清除全部数据 |
@@ -78,19 +78,19 @@
 ### 3.3 界面规格
 
 **热键面板（/panel）**
-- 尺寸 520×420，最大高度为屏幕工作区的 60%；无边框、置顶、不占任务栏。
+- 尺寸 440×420，最大高度为屏幕工作区的 60%；无边框、置顶、不占任务栏。
 - 优先出现在当前文本插入符 / 聚焦输入框附近：距插入符/控件底边 8px（按 DPI 缩放）下方显示；下方空间不足时翻转到上方且不遮挡当前文本行；水平/垂直方向夹取在工作区内。取不到插入符或焦点控件矩形异常（覆盖超过工作区 3/4）时，回退到鼠标所在显示器工作区居中。
-- 结构：搜索框 → 收藏区（横向两张卡片）→ 最近列表 → 底部快捷键提示。
-- 每条显示：类型色块/缩略图、单行内容摘要、来源应用、相对时间。
+- 结构：搜索框 → 收藏区（横向两张卡片）→ 最近列表（置顶项排在前面）→ 底部快捷键提示。
+- 每条显示：类型色块/缩略图、单行内容摘要、来源应用、相对时间；收藏显示星标，置顶显示图钉。
 - 单击收藏卡片或最近列表中的条目即直接使用：写入剪贴板、隐藏面板，并按「自动粘贴」设置还原焦点后模拟 `Ctrl+V`（关闭自动粘贴时只写剪贴板）。
-- 面板底部「收藏 / 删除」按钮作用于键盘选中项（`↑↓` 选择）；鼠标单击条目即使用并收起面板，不再用于选中。
+- 面板底部「置顶 / 收藏 / 删除」按钮作用于键盘选中项（`↑↓` 选择）；鼠标单击条目即使用并收起面板，不再用于选中。
 - 图片条目显示缩略图；文本条目显示首行摘要。
 - 空状态：没有记录时显示「复制任意文字或图片后，会出现在这里」。
 
 **主窗口（/main）**
 - 默认 900×620，最小 720×480；标准窗口边框，可最大化，占任务栏。
 - 左侧 180px 侧栏：全部、文本、图片、收藏，下方为来源应用列表（动态，最多显示 10 个，超出折叠）。
-- 右侧列表：缩略图 + 两行摘要 + 来源 + 时间 + 收藏星标；列表分页，每页 100 条；双击条目复制到剪贴板（不模拟粘贴），窗口内提示「已复制」。
+- 右侧列表：缩略图 + 两行摘要 + 来源 + 时间 + 收藏星标 + 行尾置顶按钮；列表分页，每页 100 条；双击条目复制到剪贴板（不模拟粘贴），窗口内提示「已复制」；右键菜单提供置顶、收藏、复制、详情、删除。
 - 列表条目左侧常驻复选框；勾选 ≥1 条时列表上方出现「已选 N 条 · 合并复制 · 清空选择」。合并按勾选顺序用单个 `\n` 连接文本条目写入剪贴板，图片条目不可勾选；合并结果会作为一条来源为 ClipBox 的新记录出现在历史中；切换分类、来源或搜索词时清空勾选。
 - 顶部：搜索框、清空历史按钮、设置入口。
 - 详情：点击条目右侧「查看」或右键「详情」打开弹层，展示全文或原图及元数据（类型、尺寸、来源、时间）。
@@ -111,6 +111,7 @@
 | 面板 | `Enter` | 置入剪贴板并按设置自动粘贴 |
 | 面板 | `Ctrl+Enter` | 仅复制到剪贴板，关闭面板 |
 | 面板 | `Ctrl+D` | 收藏 / 取消收藏 |
+| 面板 | `Ctrl+P` | 置顶 / 取消置顶 |
 | 面板 | `Delete` | 删除选中项 |
 | 面板 | `Esc` | 关闭面板 |
 | 面板 | 直接输入 | 过滤搜索 |
@@ -231,7 +232,7 @@ ClipBox/
 ### 5.1 SQLite 表
 
 ```sql
-PRAGMA user_version = 1;
+PRAGMA user_version = 3;
 
 CREATE TABLE item (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -246,25 +247,28 @@ CREATE TABLE item (
   height       INTEGER,
   size_bytes   INTEGER,
   pinned       INTEGER NOT NULL DEFAULT 0,
+  topped       INTEGER NOT NULL DEFAULT 0,
   created_at   INTEGER NOT NULL,        -- 首次复制时间，Unix ms
-  updated_at   INTEGER NOT NULL         -- 最近一次复制时间，Unix ms
+  updated_at   INTEGER NOT NULL,        -- 最近一次复制时间，Unix ms
+  html         BLOB,                    -- CF_HTML 原始规范化字节（v2）
+  rtf          BLOB                     -- RTF 原始规范字节（v2）
 );
 
-CREATE INDEX idx_item_order  ON item(pinned DESC, updated_at DESC);
+CREATE INDEX idx_item_order  ON item(pinned DESC, topped DESC, updated_at DESC);
 CREATE INDEX idx_item_kind   ON item(kind);
 CREATE INDEX idx_item_source ON item(source_app);
 ```
 
 ### 5.2 存储规则
 
-- **去重**：以 `hash` 唯一。重复复制执行 `INSERT ... ON CONFLICT(hash) DO UPDATE`，只更新 `updated_at`、`source_app`、`source_title`、`size_bytes`，保留 `pinned`。
+- **去重**：以 `hash` 唯一。重复复制执行 `INSERT ... ON CONFLICT(hash) DO UPDATE`，只更新 `updated_at`、`source_app`、`source_title`、`size_bytes` 与富格式列，保留 `pinned` 与 `topped`。
   - 文本 hash：`sha256("clipbox:text\0" + 文本 UTF-8 字节)`。
   - 图片 hash：`sha256("clipbox:image\0" + 宽 LE + 高 LE + RGBA 原始像素)`，使同一截图从不同来源、不同编码复制时仍能去重；域前缀保证文本与图片的 hash 永不互相碰撞。
-- **排序**：`pinned DESC, updated_at DESC`。面板收藏区取 `pinned=1` 最近 10 条；最近列表排除已展示的收藏项（前端按 id 去重）。
+- **排序**：`pinned DESC, topped DESC, updated_at DESC, id DESC`。收藏（`pinned`）与置顶（`topped`）相互独立，均可多项；面板收藏区取 `pinned=1` 最近 10 条，最近列表排除已展示的收藏项（前端按 id 去重，置顶项位于最近列表前部）。
 - **文本截断**：列表接口只返回前 200 个字符的 `preview`；全文通过 `get_item` 获取。
 - **图片**：原图 `images/{hash}.png`，缩略图 `thumbs/{hash}.png`（最长边 256px，保持宽高比，保留透明通道）。数据库只存相对路径、宽高、字节数；IPC 返回基于应用数据目录的绝对路径，前端用 `convertFileSrc` 转换为 `asset:` 资源地址。删除条目时同步删除两个文件；清空时删除目录内容。
 - **搜索**：`content LIKE '%' || ?1 || '%'`，`COLLATE NOCASE`。500 条规模下无需 FTS。
-- **迁移**：启动时读取 `PRAGMA user_version`，按版本顺序执行迁移脚本。
+- **迁移**：启动时读取 `PRAGMA user_version`，按版本顺序执行迁移脚本（v1→v2 增加 `html`/`rtf`，v2→v3 增加 `topped` 并重建排序索引）。
 - **并发**：后端只维护一个 `Connection`，用 `Mutex` 串行化访问。
 
 ### 5.3 配置（config.json）
@@ -304,6 +308,7 @@ CREATE INDEX idx_item_source ON item(source_app);
 | `list_items` | `{ query?, kind?: "text"\|"image", source?, pinnedOnly?, offset, limit }` | `{ items: ItemPreview[], total }` | 列表查询；`ItemPreview` 含 `preview` |
 | `get_item` | `{ id }` | `ItemDetail \| null` | 全文/原图路径与元数据；条目不存在时为 `null` |
 | `toggle_pin` | `{ id }` | `bool` | 收藏/取消，返回新状态 |
+| `toggle_top` | `{ id }` | `bool` | 置顶/取消置顶，返回新状态 |
 | `delete_item` | `{ id }` | `void` | 删除并清理文件 |
 | `clear_all` | `{}` | `void` | 清空全部（保留设置） |
 | `copy_item` | `{ id }` | `void` | 只写剪贴板，不关闭面板、不粘贴 |
@@ -325,7 +330,7 @@ CREATE INDEX idx_item_source ON item(source_app);
 
 | 事件 | 载荷 | 触发时机 |
 |---|---|---|
-| `items://changed` | `{ reason: "insert" \| "delete" \| "pin" \| "clear" }` | 列表数据变化后广播，两个窗口都订阅 |
+| `items://changed` | `{ reason: "insert" \| "delete" \| "pin" \| "top" \| "clear" }` | 列表数据变化后广播，两个窗口都订阅 |
 | `recording://paused` | `{ paused: bool }` | 暂停状态变化 |
 | `settings://changed` | `SettingsView` | 设置保存后广播，其他窗口同步 |
 | `panel://shown` | `null` | 面板每次显示时通知前端重置搜索与选中项 |
@@ -347,6 +352,7 @@ type ItemPreview = {
   height: number | null;
   sizeBytes: number | null;
   pinned: boolean;
+  topped: boolean;
   createdAt: number;
   updatedAt: number;
 };
@@ -504,7 +510,7 @@ type ItemDetail = ItemPreview & {
 ### 10.2 手动验收清单（Windows）
 
 1. 复制文本、图片，面板与主窗口均可见。
-2. 重复复制同内容不产生重复条目，且置顶。
+2. 重复复制同内容不产生重复条目，且更新时间并排到最前。
 3. 热键在任意应用前台时都能唤出面板；再按一次隐藏。
 4. 自动粘贴可用：记事本、浏览器输入框、终端。
 5. 关闭自动粘贴后，选中只复制。

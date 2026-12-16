@@ -1,4 +1,4 @@
-import { ImageIcon, Star } from "lucide-react";
+import { ImageIcon, Pin, Star } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ItemPreview } from "../../lib/types";
 import { friendlySource, relativeTime } from "../../lib/format";
@@ -13,6 +13,7 @@ export function ItemList({
   checkedIds,
   onSelect,
   onToggleCheck,
+  onToggleTop,
   onOpen,
   onContextMenu,
   onLoadMore,
@@ -25,6 +26,7 @@ export function ItemList({
   checkedIds: number[];
   onSelect: (id: number) => void;
   onToggleCheck: (item: ItemPreview, checked: boolean) => void;
+  onToggleTop: (item: ItemPreview) => void;
   onOpen: (item: ItemPreview) => void;
   onContextMenu: (event: ReactMouseEvent, item: ItemPreview) => void;
   onLoadMore: () => void;
@@ -95,6 +97,20 @@ export function ItemList({
             {item.pinned && (
               <Star size={14} className="shrink-0 fill-amber-400 text-amber-500" />
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleTop(item)}
+            aria-pressed={item.topped}
+            aria-label={item.topped ? "取消置顶" : "置顶"}
+            title={item.topped ? "取消置顶" : "置顶"}
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+              item.topped
+                ? "text-[var(--accent)]"
+                : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+            }`}
+          >
+            <Pin size={14} className={item.topped ? "fill-current" : ""} />
           </button>
         </div>
       ))}

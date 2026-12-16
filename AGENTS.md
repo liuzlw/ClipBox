@@ -24,7 +24,7 @@ ClipBox：Windows 本地剪贴板历史工具（文本 + 图片），Tauri 2 + R
 | `src-tauri/src/caret.rs` | 面板锚点：Win32 插入符 → 常驻 UIA 工作线程 → None |
 | `src-tauri/src/paste.rs` | prepare（校验+hash）→ write、焦点还原、SendInput |
 | `src-tauri/src/window_mgr.rs` | 面板异步定位/显示/隐藏、主窗口关闭即隐藏 |
-| `src-tauri/src/commands.rs` | 全部 IPC 命令（16 个） |
+| `src-tauri/src/commands.rs` | 全部 IPC 命令（18 个） |
 | `docs/superpowers/specs/` | 需求与技术设计（产品契约） |
 | `docs/superpowers/plans/` | 实现计划与“实现期间的关键修订”（历史参考，勿全量照抄） |
 
@@ -46,12 +46,12 @@ Windows 专属代码无法在 macOS 上完整交叉编译（`libsqlite3-sys` 需
 
 ## 关键不变量
 
-- **记录管线**：回调入口先取前景应用（再睡 100ms 等剪贴板稳定）；先敏感检查；文本优先，文本为空才读图片；文本 ≤1MB、图片编码后 PNG ≤ 配置上限且 ≤8192px；hash 带域前缀（`clipbox:text\0` / `clipbox:image\0`）；自有写入按 hash + 2 秒 TTL 忽略；图片在 DB 锁内先查 `exists` 再落盘/插入，插入失败只清理本次新建文件；清理在单事务内完成并持锁删文件。
-- **粘贴**：`prepare` 计算 hash 与校验 → `remember_own_write` → `write`；只有存在原窗口句柄、`SetForegroundWindow` 成功且回读前台窗口一致时才 `SendInput`；修饰键按下时拒绝；失败保留剪贴板并通知手动粘贴。macOS 开发环境不自动粘贴。
+- **记录管线**：回调入口先取前景应用（再睡 100ms 等剪贴板稳定）；先敏感检查；文本优先，文本为空才读图片；文本同时携带 HTML/RTF 时合计 ≤16MB 一并保存、超限降级纯文本；文本 ≤1MB、图片编码后 PNG ≤ 配置上限且 ≤8192px；入库 hash 带域前缀（`clipbox:text\0` / `clipbox:image\0`，富文本仍按纯文本去重）；自有写入按文本 hash 或三格式 `hash_rich` + 2 秒 TTL 忽略；图片在 DB 锁内先查 `exists` 再落盘/插入，插入失败只清理本次新建文件；清理在单事务内完成并持锁删文件。批量合并文本超过 1MB 时只复制到剪贴板、不写入历史。
+- **粘贴**：`prepare` 计算 hash 与校验 → `remember_own_write` → `write`（富文本在同一次剪贴板写入中写纯文本 + HTML + RTF）；只有存在原窗口句柄、`SetForegroundWindow` 成功且回读前台窗口一致时才 `SendInput`；修饰键按下时拒绝；失败保留剪贴板并通知手动粘贴。macOS 开发环境不自动粘贴。
 - **路径**：数据库存相对路径；IPC 返回基于应用数据目录的绝对路径；前端用 `convertFileSrc`；asset scope 仅 `images/**`、`thumbs/**`。
 - **设置更新**：`settings_update` 互斥串行；先原子保存；热键先注册新再注销旧，失败回滚磁盘并记录 `hotkeyConflict`；开机自启失败回滚字段；成功清空冲突。
-- **窗口**：主窗口关闭 = 隐藏到托盘；单实例重复启动 = 唤出主窗口；面板定位在后台线程取锚点，回主线程 finalize；显示后 250ms 内忽略失焦事件。
-- **清除数据**：写 `purge.flag` 后重启；新进程在打开 DB 前删除 `clipboard.db*`、图片、缩略图、日志、配置。
+- **窗口**：主窗口关闭 = 隐藏到托盘；单实例重复启动 = 唤出主窗口；面板定位在后台线程取锚点，回主线程 finalize；锚点不可用时在鼠标所在显示器居中，DPI 变化后重设位置；显示后 250ms 内忽略失焦事件。
+- **清除数据**：写 `purge.flag` 后重启；新进程在打开 DB 前删除 `clipboard.db*`、图片、缩略图、日志、配置（含 `config.json.bak` / `config.json.tmp`）。
 
 ## 修改指南
 

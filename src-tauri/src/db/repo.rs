@@ -5,7 +5,7 @@ use super::model::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-const PREVIEW_COLUMNS: &str = "id, kind, CASE WHEN kind='text' THEN COALESCE(substr(content,1,200),'') ELSE COALESCE(source_app,'图片') END, thumb_path, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at";
+const PREVIEW_COLUMNS: &str = "id, kind, CASE WHEN kind='text' THEN COALESCE(substr(content,1,200),'') ELSE COALESCE(source_app,'图片') END, thumb_path, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at, topped";
 
 const FILTER_SQL: &str = r#"(?1 IS NULL OR content LIKE '%' || ?1 || '%' ESCAPE '\') AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR source_app = ?3) AND (?4 = 0 OR pinned = 1)"#;
 
@@ -30,6 +30,7 @@ fn row_to_preview(row: &Row<'_>) -> rusqlite::Result<ItemPreview> {
         pinned: row.get::<_, i64>(9)? != 0,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        topped: row.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -45,6 +46,10 @@ pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i
            html = COALESCE(excluded.html, item.html),
            rtf = COALESCE(excluded.rtf, item.rtf),
            size_bytes = CASE
+             WHEN item.kind = 'text' THEN
+               COALESCE(length(CAST(COALESCE(excluded.content, item.content) AS BLOB)), 0)
+               + COALESCE(length(COALESCE(excluded.html, item.html)), 0)
+               + COALESCE(length(COALESCE(excluded.rtf, item.rtf)), 0)
              WHEN excluded.html IS NULL AND excluded.rtf IS NULL THEN item.size_bytes
              ELSE excluded.size_bytes
            END
@@ -81,12 +86,12 @@ pub fn get_with_rich(
             Ok((
                 ItemDetail {
                     base: row_to_preview(row)?,
-                    content: row.get(12)?,
-                    image_path: row.get(13)?,
+                    content: row.get(13)?,
+                    image_path: row.get(14)?,
                 },
                 ItemRich {
-                    html: row.get(14)?,
-                    rtf: row.get(15)?,
+                    html: row.get(15)?,
+                    rtf: row.get(16)?,
                 },
             ))
         },
@@ -107,6 +112,14 @@ pub fn get_text(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, 
 /// Returns the pinned flag without loading the rich-format blobs.
 pub fn pinned(conn: &Connection, id: i64) -> rusqlite::Result<Option<bool>> {
     conn.query_row("SELECT pinned FROM item WHERE id = ?1", [id], |row| {
+        Ok(row.get::<_, i64>(0)? != 0)
+    })
+    .optional()
+}
+
+/// Returns the top flag without loading the rich-format blobs.
+pub fn topped(conn: &Connection, id: i64) -> rusqlite::Result<Option<bool>> {
+    conn.query_row("SELECT topped FROM item WHERE id = ?1", [id], |row| {
         Ok(row.get::<_, i64>(0)? != 0)
     })
     .optional()
@@ -133,7 +146,7 @@ pub fn list(
     let pinned_only = if filter.pinned_only { 1i64 } else { 0i64 };
 
     let sql = format!(
-        "SELECT {PREVIEW_COLUMNS} FROM item WHERE {FILTER_SQL} ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT ?5 OFFSET ?6"
+        "SELECT {PREVIEW_COLUMNS} FROM item WHERE {FILTER_SQL} ORDER BY pinned DESC, topped DESC, updated_at DESC, id DESC LIMIT ?5 OFFSET ?6"
     );
     let mut stmt = conn.prepare(&sql)?;
     let items = stmt
@@ -159,8 +172,8 @@ pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<ItemDetail>> {
         |row| {
             Ok(ItemDetail {
                 base: row_to_preview(row)?,
-                content: row.get(12)?,
-                image_path: row.get(13)?,
+                content: row.get(13)?,
+                image_path: row.get(14)?,
             })
         },
     )
@@ -171,6 +184,14 @@ pub fn set_pinned(conn: &Connection, id: i64, pinned: bool) -> rusqlite::Result<
     let changed = conn.execute(
         "UPDATE item SET pinned = ?2 WHERE id = ?1",
         params![id, if pinned { 1i64 } else { 0i64 }],
+    )?;
+    Ok(changed > 0)
+}
+
+pub fn set_topped(conn: &Connection, id: i64, topped: bool) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE item SET topped = ?2 WHERE id = ?1",
+        params![id, if topped { 1i64 } else { 0i64 }],
     )?;
     Ok(changed > 0)
 }
@@ -214,8 +235,7 @@ pub fn sources(conn: &Connection) -> rusqlite::Result<Vec<SourceCount>> {
         "SELECT source_app, COUNT(*) FROM item
          WHERE source_app IS NOT NULL AND source_app <> ''
          GROUP BY source_app
-         ORDER BY COUNT(*) DESC, source_app ASC
-         LIMIT 20",
+         ORDER BY COUNT(*) DESC, source_app ASC",
     )?;
     let rows = stmt.query_map([], |row| {
         Ok(SourceCount {
@@ -307,6 +327,43 @@ mod tests {
         upsert(&conn, &text_item("h1", "hello"), 2000).unwrap();
         let item = get(&conn, id).unwrap().unwrap();
         assert!(item.base.pinned);
+    }
+
+    #[test]
+    fn list_orders_favorites_then_topped_then_recent() {
+        let (_dir, conn) = setup();
+        let recent = upsert(&conn, &text_item("h-recent", "recent"), 4000).unwrap();
+        let topped_old = upsert(&conn, &text_item("h-topped-old", "topped old"), 2000).unwrap();
+        let topped_new = upsert(&conn, &text_item("h-topped-new", "topped new"), 3000).unwrap();
+        let favorite = upsert(&conn, &text_item("h-favorite", "favorite"), 2000).unwrap();
+        set_topped(&conn, topped_old, true).unwrap();
+        set_topped(&conn, topped_new, true).unwrap();
+        set_pinned(&conn, favorite, true).unwrap();
+
+        let page = list(&conn, &ListFilter::default(), 0, 10).unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|item| item.id).collect();
+        assert_eq!(ids, vec![favorite, topped_new, topped_old, recent]);
+        assert!(page.items[0].pinned);
+        assert!(!page.items[0].topped);
+        assert!(page.items[1].topped);
+        assert!(!page.items[1].pinned);
+        assert!(page.items[2].topped);
+    }
+
+    #[test]
+    fn topping_is_independent_of_favorites_and_survives_upsert() {
+        let (_dir, conn) = setup();
+        let id = upsert(&conn, &text_item("h1", "hello"), 1000).unwrap();
+        assert_eq!(topped(&conn, id).unwrap(), Some(false));
+        set_topped(&conn, id, true).unwrap();
+        assert_eq!(topped(&conn, id).unwrap(), Some(true));
+
+        upsert(&conn, &text_item("h1", "hello"), 2000).unwrap();
+        assert_eq!(topped(&conn, id).unwrap(), Some(true));
+        assert_eq!(pinned(&conn, id).unwrap(), Some(false));
+
+        set_pinned(&conn, id, true).unwrap();
+        assert_eq!(topped(&conn, id).unwrap(), Some(true));
     }
 
     #[test]
@@ -484,7 +541,9 @@ mod tests {
     fn missing_ids_return_none_and_false() {
         let (_dir, conn) = setup();
         assert!(get(&conn, 424242).unwrap().is_none());
+        assert_eq!(topped(&conn, 424242).unwrap(), None);
         assert!(!set_pinned(&conn, 424242, true).unwrap());
+        assert!(!set_topped(&conn, 424242, true).unwrap());
     }
 
     #[test]
@@ -535,6 +594,18 @@ mod tests {
     }
 
     #[test]
+    fn sources_returns_every_app_without_a_limit() {
+        let (_dir, conn) = setup();
+        for index in 0..25 {
+            let mut item = text_item(&format!("h{index}"), &format!("text {index}"));
+            item.source_app = Some(format!("app{index}.exe"));
+            upsert(&conn, &item, 1000 + index).unwrap();
+        }
+
+        assert_eq!(sources(&conn).unwrap().len(), 25);
+    }
+
+    #[test]
     fn delete_returns_image_paths() {
         let (_dir, conn) = setup();
         let mut item = image_item("h1", Some("code.exe"));
@@ -581,7 +652,11 @@ mod tests {
         let mut item = text_item("h1", "hello");
         item.html = Some(b"<b>hello</b>".to_vec());
         item.rtf = Some(b"{\\rtf1 hello}".to_vec());
-        item.size_bytes = Some(item.content.as_ref().unwrap().len() as i64 + 6 + 13);
+        item.size_bytes = Some(
+            (item.content.as_ref().unwrap().len()
+                + item.html.as_ref().unwrap().len()
+                + item.rtf.as_ref().unwrap().len()) as i64,
+        );
         let id = upsert(&conn, &item, 1000).unwrap();
 
         let (_, rich) = get_with_rich(&conn, id).unwrap().unwrap();
@@ -595,6 +670,36 @@ mod tests {
         assert_eq!(detail.content.as_deref(), Some("hello"));
         assert!(rich.html.is_some() && rich.rtf.is_some());
         assert_eq!(detail.base.size_bytes, item.size_bytes);
+    }
+
+    #[test]
+    fn upsert_recomputes_size_from_the_merged_rich_formats() {
+        let (_dir, conn) = setup();
+        let text = "hello";
+        let old_rtf = b"{\\rtf1 old}".to_vec();
+        let mut first = text_item("h1", text);
+        first.html = Some(b"<b>hello</b>".to_vec());
+        first.rtf = Some(old_rtf.clone());
+        first.size_bytes =
+            Some((text.len() + first.html.as_ref().unwrap().len() + old_rtf.len()) as i64);
+        let id = upsert(&conn, &first, 1000).unwrap();
+
+        // A later copy of the same text provides HTML but no RTF; the old RTF
+        // is kept by COALESCE, so the stored size must include it too.
+        let new_html = b"<i>hello</i>".to_vec();
+        let mut second = text_item("h1", text);
+        second.html = Some(new_html.clone());
+        second.size_bytes = Some((text.len() + new_html.len()) as i64);
+        upsert(&conn, &second, 2000).unwrap();
+
+        let detail = get(&conn, id).unwrap().unwrap();
+        assert_eq!(
+            detail.base.size_bytes,
+            Some((text.len() + new_html.len() + old_rtf.len()) as i64)
+        );
+        let (_, rich) = get_with_rich(&conn, id).unwrap().unwrap();
+        assert_eq!(rich.html.as_deref(), Some(&new_html[..]));
+        assert_eq!(rich.rtf.as_deref(), Some(&old_rtf[..]));
     }
 
     #[test]

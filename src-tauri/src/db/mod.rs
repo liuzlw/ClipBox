@@ -19,12 +19,13 @@ CREATE TABLE IF NOT EXISTS item (
   height       INTEGER,
   size_bytes   INTEGER,
   pinned       INTEGER NOT NULL DEFAULT 0,
+  topped       INTEGER NOT NULL DEFAULT 0,
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL,
   html         BLOB,
   rtf          BLOB
 );
-CREATE INDEX IF NOT EXISTS idx_item_order  ON item(pinned DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_item_order  ON item(pinned DESC, topped DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_item_kind   ON item(kind);
 CREATE INDEX IF NOT EXISTS idx_item_source ON item(source_app);
 "#;
@@ -42,20 +43,29 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 
 fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version < 1 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(SCHEMA)?;
-        tx.pragma_update(None, "user_version", 2)?;
-        tx.commit()?;
-    } else if version < 2 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "ALTER TABLE item ADD COLUMN html BLOB;
-             ALTER TABLE item ADD COLUMN rtf BLOB;",
-        )?;
-        tx.pragma_update(None, "user_version", 2)?;
-        tx.commit()?;
+    if version >= 3 {
+        return Ok(());
     }
+    let tx = conn.transaction()?;
+    if version < 1 {
+        tx.execute_batch(SCHEMA)?;
+    } else {
+        if version < 2 {
+            tx.execute_batch(
+                "ALTER TABLE item ADD COLUMN html BLOB;
+                 ALTER TABLE item ADD COLUMN rtf BLOB;",
+            )?;
+        }
+        if version < 3 {
+            tx.execute_batch(
+                "ALTER TABLE item ADD COLUMN topped INTEGER NOT NULL DEFAULT 0;
+                 DROP INDEX IF EXISTS idx_item_order;
+                 CREATE INDEX idx_item_order ON item(pinned DESC, topped DESC, updated_at DESC);",
+            )?;
+        }
+    }
+    tx.pragma_update(None, "user_version", 3)?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -152,16 +162,63 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
-        let (content, html, rtf): (String, Option<Vec<u8>>, Option<Vec<u8>>) = conn
+        assert_eq!(version, 3);
+        let (content, html, rtf, topped): (String, Option<Vec<u8>>, Option<Vec<u8>>, i64) = conn
             .query_row(
-                "SELECT content, html, rtf FROM item WHERE hash='h-old'",
+                "SELECT content, html, rtf, topped FROM item WHERE hash='h-old'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
         assert_eq!(content, "old");
         assert!(html.is_none() && rtf.is_none());
+        assert_eq!(topped, 0);
+    }
+
+    #[test]
+    fn migrates_v2_database_adding_topped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE item (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   kind TEXT NOT NULL CHECK (kind IN ('text','image')),
+                   content TEXT, image_path TEXT, thumb_path TEXT,
+                   hash TEXT NOT NULL UNIQUE, source_app TEXT, source_title TEXT,
+                   width INTEGER, height INTEGER, size_bytes INTEGER,
+                   pinned INTEGER NOT NULL DEFAULT 0,
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                   html BLOB, rtf BLOB);
+                 INSERT INTO item (kind, content, hash, pinned, created_at, updated_at)
+                   VALUES ('text','kept','h-kept',1,1,1);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+
+        let conn = open(&path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        let (content, pinned, topped): (String, i64, i64) = conn
+            .query_row(
+                "SELECT content, pinned, topped FROM item WHERE hash='h-kept'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((content.as_str(), pinned, topped), ("kept", 1, 0));
+        let index: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_item_order'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(index.contains("topped"));
     }
 
     #[test]
@@ -171,7 +228,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let table: String = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='item'",
@@ -211,7 +268,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='item'",
@@ -234,7 +291,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let table: String = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='item'",

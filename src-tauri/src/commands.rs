@@ -126,6 +126,24 @@ pub fn toggle_pin(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result
 }
 
 #[tauri::command]
+pub fn toggle_top(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let topped = {
+        let connection = state
+            .db
+            .lock()
+            .map_err(|_| "db lock poisoned".to_string())?;
+        let current = db::repo::topped(&connection, id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let next = !current;
+        db::repo::set_topped(&connection, id, next).map_err(|e| e.to_string())?;
+        next
+    };
+    let _ = app.emit("items://changed", serde_json::json!({ "reason": "top" }));
+    Ok(topped)
+}
+
+#[tauri::command]
 pub fn delete_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> Result<(), String> {
     // Unlink the files while the DB lock is held so a concurrent watcher
     // insert with the same hash cannot have its files removed underneath it.
@@ -226,6 +244,18 @@ pub fn copy_items(
     if let Err(error) = paste::write(prepared) {
         state.forget_own_write(&hash);
         return Err(error);
+    }
+
+    if record_text.len() > crate::clip::read::MAX_TEXT_BYTES {
+        watcher::emit_storage_error(
+            &app,
+            &format!(
+                "合并内容共 {} 字节，超过 {} 字节上限，已复制到剪贴板但未写入历史",
+                record_text.len(),
+                crate::clip::read::MAX_TEXT_BYTES
+            ),
+        );
+        return Ok(count);
     }
 
     // The merged text is new content that exists nowhere else in the history,
@@ -362,14 +392,21 @@ pub fn update_settings(
     // Persist first so a runtime-only change can never diverge from disk.
     next.save(&state.data_dir)?;
 
+    let previous_conflict = state.hotkey_conflict();
     if before.hotkey != next.hotkey {
         if let Err(error) = hotkey::apply(&app, &before.hotkey, &next.hotkey) {
             if let Err(save_error) = before.save(&state.data_dir) {
                 crate::logging::line(&format!("settings rollback save failed: {save_error}"));
             }
-            // Disk has been rolled back to the old working hotkey, so this is
-            // not a persisted conflict: the UI shows a transient error instead.
-            state.set_hotkey_conflict(None);
+            // Disk has been rolled back to the previous hotkey. If that hotkey
+            // was already unusable (for example it failed at startup), keep
+            // reporting the conflict for the hotkey that is still in effect.
+            state.set_hotkey_conflict(
+                previous_conflict
+                    .as_ref()
+                    .filter(|hotkey| **hotkey == before.hotkey)
+                    .cloned(),
+            );
             let _ = app.emit(
                 "hotkey://conflict",
                 serde_json::json!({ "accelerator": next.hotkey }),
@@ -381,6 +418,17 @@ pub fn update_settings(
             return Err(format!("热键不可用：{error}"));
         }
         state.set_hotkey_conflict(None);
+    } else if state.hotkey_conflict().is_some() {
+        // The configured hotkey failed to register earlier. Saving the same
+        // value should retry it, otherwise the user would have to switch to a
+        // different accelerator and back just to recover.
+        match hotkey::register_initial(&app, &next.hotkey) {
+            Ok(()) => state.set_hotkey_conflict(None),
+            Err(error) => {
+                crate::logging::line(&format!("hotkey retry failed: {error}"));
+                state.set_hotkey_conflict(Some(next.hotkey.clone()));
+            }
+        }
     }
 
     if before.autostart != next.autostart {

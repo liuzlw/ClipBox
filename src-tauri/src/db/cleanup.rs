@@ -150,6 +150,23 @@ mod tests {
     }
 
     #[test]
+    fn topped_items_are_still_cleaned_by_age_and_limit() {
+        let (_dir, conn) = setup();
+        let day = 86_400_000i64;
+        let now = 40 * day;
+        let old = repo::upsert(&conn, &item("topped-old", 0), 0).unwrap();
+        repo::set_topped(&conn, old, true).unwrap();
+        repo::upsert(&conn, &item("fresh", now), now).unwrap();
+
+        let deleted = cleanup(&conn, now, 500, 30).unwrap();
+        assert_eq!(deleted.len(), 1);
+
+        let page = repo::list(&conn, &ListFilter::default(), 0, 10).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].preview, "fresh");
+    }
+
+    #[test]
     fn removes_items_older_than_max_days() {
         let (_dir, conn) = setup();
         let day = 86_400_000i64;
