@@ -3,7 +3,9 @@ use tauri::{
 };
 
 use crate::caret;
+use crate::clip;
 use crate::logging;
+use crate::panel_focus;
 use crate::paste;
 use crate::state::AppState;
 
@@ -17,9 +19,13 @@ pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn hide_panel(app: &AppHandle) {
+    panel_focus::suspend(app);
     if let Some(window) = app.get_webview_window("panel") {
         let _ = window.hide();
     }
+    // Restoring focusability while hidden (after the hide has been dispatched)
+    // keeps the next ordinary show focusable without activating the panel now.
+    panel_focus::restore_focusable(app);
 }
 
 /// Centers `size` within a monitor work area, clamping negative offsets (an
@@ -153,27 +159,36 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     };
     if panel.is_visible().unwrap_or(false) {
-        let _ = panel.hide();
+        hide_panel(app);
         return Ok(());
     }
 
     // Capture the paste target now, on the main thread; the caret lookup may
     // block on UI Automation and must not run on the event loop.
-    if let Some(state) = app.try_state::<AppState>() {
+    let preserve_focus = if let Some(state) = app.try_state::<AppState>() {
         // Do not overwrite the paste target while another show is still
         // resolving its anchor; the pending show owns prev_hwnd.
         if !state.begin_panel_show() {
             return Ok(());
         }
         state.set_prev_hwnd(paste::current_foreground());
-    }
+        let hotkey = state
+            .settings
+            .lock()
+            .map(|settings| settings.hotkey.clone())
+            .unwrap_or_default();
+        let app_name = clip::source::foreground().and_then(|source| source.app);
+        panel_focus::should_preserve_focus(app_name.as_deref(), &hotkey)
+    } else {
+        false
+    };
 
     let worker_app = app.clone();
     std::thread::spawn(move || {
         let probe = caret::focus_anchor();
         let main_app = worker_app.clone();
         let scheduled = worker_app.run_on_main_thread(move || {
-            let _ = finalize_show_panel(&main_app, probe);
+            let _ = finalize_show_panel(&main_app, probe, preserve_focus);
             if let Some(state) = main_app.try_state::<AppState>() {
                 state.end_panel_show();
             }
@@ -187,7 +202,11 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn finalize_show_panel(app: &AppHandle, probe: caret::AnchorProbe) -> tauri::Result<()> {
+fn finalize_show_panel(
+    app: &AppHandle,
+    probe: caret::AnchorProbe,
+    preserve_focus: bool,
+) -> tauri::Result<()> {
     let Some(panel) = app.get_webview_window("panel") else {
         logging::line("panel show failed reason=no_panel_window");
         return Ok(());
@@ -278,8 +297,12 @@ fn finalize_show_panel(app: &AppHandle, probe: caret::AnchorProbe) -> tauri::Res
         logging::line(&format!("panel show failed stage=position error={error}"));
         return Err(error);
     }
+    // VS Code closes its Quick Input when it loses activation, so show the
+    // panel without taking focus there and let low-level hooks route keys.
+    let preserve_focus = preserve_focus && panel_focus::prepare_no_activate(app);
     if let Err(error) = panel.show() {
         logging::line(&format!("panel show failed stage=show error={error}"));
+        panel_focus::restore_focusable(app);
         return Err(error);
     }
     // Moving a window between monitors with different DPI can make the runtime
@@ -288,9 +311,23 @@ fn finalize_show_panel(app: &AppHandle, probe: caret::AnchorProbe) -> tauri::Res
     if let Err(error) = panel.set_position(position) {
         logging::line(&format!("panel reposition after show failed: {error}"));
     }
-    if let Err(error) = panel.set_focus() {
-        logging::line(&format!("panel show failed stage=focus error={error}"));
-        return Err(error);
+    let mut focus_ok = true;
+    if preserve_focus {
+        if let Err(error) = panel_focus::arm(app) {
+            logging::line(&format!("panel focus-preserving mode failed: {error}"));
+            panel_focus::restore_focusable(app);
+            focus_ok = false;
+        } else {
+            logging::line("panel focus-preserving mode armed");
+        }
+    } else {
+        focus_ok = false;
+    }
+    if !focus_ok {
+        if let Err(error) = panel.set_focus() {
+            logging::line(&format!("panel show failed stage=focus error={error}"));
+            return Err(error);
+        }
     }
     let actual = panel.outer_position().ok();
 
@@ -347,7 +384,6 @@ pub fn register_panel_events(app: &AppHandle) {
     let Some(panel) = app.get_webview_window("panel") else {
         return;
     };
-    let window = panel.clone();
     let app = app.clone();
     panel.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
@@ -355,7 +391,7 @@ pub fn register_panel_events(app: &AppHandle) {
                 .try_state::<AppState>()
                 .is_some_and(|state| state.panel_just_shown());
             if !just_shown {
-                let _ = window.hide();
+                hide_panel(&app);
             }
         }
     });

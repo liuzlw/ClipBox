@@ -5,6 +5,7 @@ pub mod db;
 pub mod hotkey;
 pub mod logging;
 pub mod notify;
+pub mod panel_focus;
 pub mod paste;
 pub mod settings;
 pub mod state;

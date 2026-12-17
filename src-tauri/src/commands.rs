@@ -341,7 +341,11 @@ pub fn paste_item(
         });
     }
 
-    let restored = paste::restore_foreground(previous);
+    // In focus-preserving mode the target never lost foreground, so do not
+    // treat the original window as unreachable merely because it already had
+    // focus. The final foreground check below still guards the injection.
+    let already_foreground = paste::current_foreground() == previous;
+    let restored = already_foreground || paste::restore_foreground(previous);
     std::thread::sleep(std::time::Duration::from_millis(120));
     if !restored || paste::current_foreground() != previous {
         crate::notify::send(&app, "焦点窗口已变化，内容已复制到剪贴板");

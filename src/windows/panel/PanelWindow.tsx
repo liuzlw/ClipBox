@@ -102,6 +102,34 @@ export function PanelWindow() {
   }, []);
 
   useEffect(() => {
+    // In focus-preserving mode (VS Code and similar editors) the window stays
+    // inactive, so keys arrive as Tauri events. Re-dispatch them as DOM
+    // keyboard events so the existing key handling stays the single source of
+    // truth for navigation and actions.
+    const unlisten = listen<{
+      key: string;
+      ctrlKey?: boolean;
+      metaKey?: boolean;
+      repeat?: boolean;
+    }>("panel://key", (event) => {
+      const { key, ctrlKey, metaKey, repeat } = event.payload;
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key,
+          ctrlKey: ctrlKey ?? false,
+          metaKey: metaKey ?? false,
+          repeat: repeat ?? false,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    }).catch(() => null);
+    return () => {
+      void unlisten.then((off) => off?.());
+    };
+  }, []);
+
+  useEffect(() => {
     if (selectedId === null) return;
     const node = scrollRef.current?.querySelector<HTMLElement>(
       `[data-id="${selectedId}"]`,
