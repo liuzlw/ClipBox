@@ -56,6 +56,7 @@ pub struct ListFilter {
     pub kind: Option<String>,
     pub source: Option<String>,
     pub pinned_only: bool,
+    pub exclude_pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

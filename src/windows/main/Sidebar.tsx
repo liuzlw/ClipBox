@@ -1,13 +1,14 @@
 import { useState } from "react";
+import { ClipboardList, History, Image, Settings, Star, Type } from "lucide-react";
 import type { Category, SourceCount } from "../../lib/types";
 import { friendlySource } from "../../lib/format";
 
-const CATEGORIES: { key: Category; label: string }[] = [
-  { key: "all", label: "全部" },
-  { key: "text", label: "文本" },
-  { key: "image", label: "图片" },
-  { key: "pinned", label: "收藏" },
-];
+export const CATEGORIES = [
+  { key: "all", label: "全部记录", icon: History },
+  { key: "text", label: "文本", icon: Type },
+  { key: "image", label: "图片", icon: Image },
+  { key: "pinned", label: "收藏", icon: Star },
+] as const;
 const COLLAPSED_SOURCE_COUNT = 10;
 
 export function Sidebar({
@@ -16,12 +17,14 @@ export function Sidebar({
   sources,
   onChangeCategory,
   onChangeSource,
+  onSettings,
 }: {
   category: Category;
   source: string | null;
   sources: SourceCount[];
   onChangeCategory: (category: Category) => void;
   onChangeSource: (source: string) => void;
+  onSettings: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const hiddenCount = Math.max(0, sources.length - COLLAPSED_SOURCE_COUNT);
@@ -30,41 +33,37 @@ export function Sidebar({
     : sources.slice(0, COLLAPSED_SOURCE_COUNT);
 
   return (
-    <aside className="flex w-44 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--panel)] p-2">
-      {CATEGORIES.map((entry) => {
-        const active = category === entry.key && source === null;
-        return (
-          <button
-            key={entry.key}
-            onClick={() => onChangeCategory(entry.key)}
-            className={`mb-1 block w-full rounded-lg px-3 py-2 text-left text-sm ${
-              active
-                ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
-                : "hover:bg-[var(--hover)]"
-            }`}
-          >
-            {entry.label}
-          </button>
-        );
-      })}
-      <div className="mt-4 px-3 text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">
-        来源
+    <aside className="flex w-44 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg)] px-3 pb-3 sm:w-48">
+      <div className="flex h-[68px] shrink-0 items-center gap-2.5 px-2 text-lg font-bold tracking-tight">
+        <span className="brand-mark"><ClipboardList size={20} strokeWidth={2.1} /></span>
+        ClipBox
       </div>
-      <div className="mt-1 min-h-0 flex-1 overflow-y-auto">
+      <nav aria-label="历史分类">
+        {CATEGORIES.map(({ key, label, icon: Icon }) => (
+          <button key={key} className="nav-item" aria-current={category === key && !source}
+            onClick={() => onChangeCategory(key)}>
+            <Icon size={16} />{label}
+          </button>
+        ))}
+      </nav>
+      <div className="mx-2 mt-4 border-t border-[var(--border)] pt-4 pb-2 text-xs font-medium text-[var(--muted)]">
+        来源应用
+      </div>
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {visibleSources.map((entry) => (
           <button
             key={entry.source}
+            title={entry.source}
             onClick={() => onChangeSource(entry.source)}
-            className={`block w-full truncate rounded-lg px-3 py-1.5 text-left text-sm ${
-              source === entry.source
-                ? "bg-[var(--accent-soft)] text-[var(--accent)]"
-                : "text-[var(--muted)] hover:bg-[var(--hover)]"
-            }`}
+            aria-current={source === entry.source}
+            className="nav-item source-item"
           >
-            {friendlySource(entry.source)}
-            <span className="ml-1 text-[10px] opacity-70">{entry.count}</span>
+            <span className="source-letter">{friendlySource(entry.source).slice(0, 1)}</span>
+            <span className="truncate">{friendlySource(entry.source)}</span>
+            <span className="ml-auto text-xs tabular-nums text-[var(--muted)]">{entry.count}</span>
           </button>
         ))}
+        {!sources.length && <p className="px-2 text-xs text-[var(--muted)]">暂无来源</p>}
         {hiddenCount > 0 && (
           <button
             onClick={() => setExpanded((value) => !value)}
@@ -73,6 +72,11 @@ export function Sidebar({
             {expanded ? "收起" : `展开更多（${hiddenCount}）`}
           </button>
         )}
+      </div>
+      <div className="mt-2 border-t border-[var(--border)] pt-2">
+        <button onClick={onSettings} title="设置（Ctrl+,）" className="nav-item">
+          <Settings size={16} />设置 <kbd className="ml-auto">Ctrl+,</kbd>
+        </button>
       </div>
     </aside>
   );

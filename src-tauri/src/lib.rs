@@ -20,49 +20,43 @@ use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::state::AppState;
 
-/// Best-effort removal of every clipboard artifact in the data directory,
-/// used on restart after the user requests a full data purge. Deleting rows is
-/// not enough because SQLite pages, WAL/SHM files and corruption backups can
-/// retain clipboard history on disk.
-///
-/// Returns `false` if any critical database file could not be removed, so the
-/// caller can keep the purge marker and retry on the next launch.
+/// Keep the marker throughout deletion, including after a crash or sharing violation.
 fn purge_data_dir(data_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(data_dir) else {
         return false;
     };
     let mut ok = true;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            ok = false;
+            continue;
+        };
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        let is_critical = !is_dir && name.starts_with("clipboard.db");
-        let is_config = !is_dir
-            && matches!(
-                name.as_ref(),
-                "config.json" | "config.json.bak" | "config.json.tmp"
-            );
-        let should_purge = if is_dir {
-            matches!(name.as_ref(), "images" | "thumbs" | "logs")
-        } else {
-            is_critical || is_config || name == "purge.flag"
+        let Ok(kind) = entry.file_type() else {
+            ok = false;
+            continue;
         };
-        if should_purge {
-            let path = entry.path();
-            let result = if is_dir {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if is_critical
-                && let Err(error) = result
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                ok = false;
-            }
+        let result = if kind.is_dir() && matches!(name.as_ref(), "images" | "thumbs" | "logs") {
+            std::fs::remove_dir_all(entry.path())
+        } else if !kind.is_dir()
+            && (name.starts_with("clipboard.db")
+                || matches!(
+                    name.as_ref(),
+                    "config.json" | "config.json.bak" | "config.json.tmp"
+                ))
+        {
+            std::fs::remove_file(entry.path())
+        } else {
+            continue;
+        };
+        if let Err(error) = result
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            ok = false;
         }
     }
-    ok
+    ok && std::fs::remove_file(data_dir.join("purge.flag")).is_ok()
 }
 
 pub fn now_ms() -> i64 {
@@ -84,6 +78,37 @@ mod time_tests {
 #[cfg(test)]
 mod purge_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn incomplete_purge_keeps_marker_until_retry_succeeds() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for name in [
+            "images/x.png",
+            "thumbs/x.png",
+            "logs/test.log",
+            "config.json",
+            "clipboard.db",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let marker = root.join("purge.flag");
+            std::fs::write(&marker, b"purge").unwrap();
+            std::fs::write(&file, b"test").unwrap();
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&file)
+                .unwrap();
+            assert!(!purge_data_dir(root), "{name}");
+            assert!(marker.exists());
+            drop(lock);
+            assert!(purge_data_dir(root));
+            assert!(!file.exists() && !marker.exists());
+        }
+    }
 
     #[test]
     fn purge_removes_clipboard_data_and_keeps_unrelated_files() {
@@ -156,11 +181,20 @@ pub fn run() {
                 .map_err(|error| format!("无法定位数据目录: {error}"))?;
             std::fs::create_dir_all(&data_dir)?;
             let purge_flag = data_dir.join("purge.flag");
-            if purge_flag.exists() && !purge_data_dir(&data_dir) {
-                // Logging is not initialized yet (purge precedes it), so report
-                // on stderr and leave the marker so the next launch retries.
-                let _ = std::fs::write(&purge_flag, b"purge");
-                eprintln!("clipbox: data purge incomplete; will retry on next launch");
+            if purge_flag.try_exists()? && !purge_data_dir(&data_dir) {
+                // Never start a new history that the pending purge would erase.
+                let message = "数据清除未完成，请关闭占用文件的程序，再次启动 ClipBox 重试。";
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+                    use windows::core::{HSTRING, w};
+                    // SAFETY: both strings remain valid for the synchronous dialog.
+                    let _ = MessageBoxW(None, &HSTRING::from(message), w!("ClipBox"), MB_ICONERROR);
+                }
+                #[cfg(not(windows))]
+                notify::send(&handle, message);
+                handle.exit(1);
+                return Ok(());
             }
             logging::init(&data_dir);
 

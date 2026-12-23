@@ -9,6 +9,7 @@ export interface UseItemsParams {
   kind?: "all" | "text" | "image";
   source?: string | null;
   pinnedOnly?: boolean;
+  excludePinned?: boolean;
   pageSize?: number;
 }
 
@@ -17,10 +18,12 @@ export function useItems({
   kind = "all",
   source = null,
   pinnedOnly = false,
+  excludePinned = false,
   pageSize = 100,
 }: UseItemsParams = {}) {
   const debouncedQuery = useDebouncedValue(query, 150);
   const [items, setItems] = useState<ItemPreview[]>([]);
+  const [appliedQuery, setAppliedQuery] = useState("");
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,6 +41,7 @@ export function useItems({
           kind: kind === "all" ? undefined : kind,
           source: source ?? undefined,
           pinnedOnly,
+          excludePinned,
           offset,
           limit: pageSize,
         });
@@ -48,6 +52,7 @@ export function useItems({
           const fresh = page.items.filter((item) => !seen.has(item.id));
           return [...previous, ...fresh];
         });
+        setAppliedQuery(debouncedQuery);
         setTotal(page.total);
         setError(null);
       } catch (reason) {
@@ -58,7 +63,7 @@ export function useItems({
         setLoading(pending.current > 0);
       }
     },
-    [debouncedQuery, kind, source, pinnedOnly, pageSize],
+    [debouncedQuery, kind, source, pinnedOnly, excludePinned, pageSize],
   );
 
   useEffect(() => {
@@ -81,5 +86,5 @@ export function useItems({
 
   const reload = useCallback(() => loadPage(0, false), [loadPage]);
 
-  return { items, total, loading, error, loadMore, reload, appliedQuery: debouncedQuery };
+  return { items, total, loading, error, loadMore, reload, appliedQuery };
 }

@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Pin, Search, Star, Trash2 } from "lucide-react";
+import { Clock3, Pin, Search, Star, Trash2, X } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { moveIndex } from "../../lib/nav";
 import { isPanelDeleteKey } from "../../lib/panelKeys";
 import { friendlySource, relativeTime } from "../../lib/format";
 import type { ItemPreview } from "../../lib/types";
-import { useItems } from "../../hooks/useItems";
+import { usePanelItems } from "../../hooks/usePanelItems";
 import { useSettings } from "../../hooks/useSettings";
 import { useTheme } from "../../hooks/useTheme";
 import { Thumb } from "../../components/Thumb";
@@ -24,26 +24,10 @@ export function PanelWindow() {
   const actingRef = useRef(false);
   const toastTimer = useRef<number | null>(null);
 
-  const favorites = useItems({ pinnedOnly: true, pageSize: 10 });
-  const recent = useItems({ query, pageSize: 100 });
-
-  const recentWithoutFavorites = useMemo(() => {
-    const favoriteIds = new Set(favorites.items.map((item) => item.id));
-    return recent.items.filter((item) => !favoriteIds.has(item.id));
-  }, [favorites.items, recent.items]);
-
-  const visible = useMemo(
-    () => [...favorites.items, ...recentWithoutFavorites],
-    [favorites.items, recentWithoutFavorites],
-  );
-
+  const { favorites, recent, rows, visible, busy: listBusy, error } = usePanelItems(query);
   const selectedIndex = visible.findIndex((item) => item.id === selectedId);
   const selectedItem: ItemPreview | undefined =
     selectedIndex >= 0 ? visible[selectedIndex] : undefined;
-
-  const normalizedQuery = query.trim();
-  const queryPending = normalizedQuery !== recent.appliedQuery.trim();
-  const listBusy = queryPending || recent.loading;
 
   const showToast = useCallback((message: string) => {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
@@ -65,9 +49,9 @@ export function PanelWindow() {
   }, []);
 
   useEffect(() => {
-    const message = settingsError ?? favorites.error ?? recent.error;
+    const message = settingsError ?? error;
     if (message) showToast(message);
-  }, [settingsError, favorites.error, recent.error, showToast]);
+  }, [settingsError, error, showToast]);
 
   useEffect(() => {
     const unlisten = listen<{ message: string }>("storage://error", (event) =>
@@ -176,14 +160,13 @@ export function PanelWindow() {
       actingRef.current = true;
       try {
         await api.togglePin(item.id);
-        await Promise.all([favorites.reload(), recent.reload()]);
       } catch (error) {
         showToast(String(error));
       } finally {
         actingRef.current = false;
       }
     },
-    [favorites.reload, recent.reload, showToast],
+    [showToast],
   );
 
   const toggleTop = useCallback(
@@ -192,14 +175,13 @@ export function PanelWindow() {
       actingRef.current = true;
       try {
         await api.toggleTop(item.id);
-        await Promise.all([favorites.reload(), recent.reload()]);
       } catch (error) {
         showToast(String(error));
       } finally {
         actingRef.current = false;
       }
     },
-    [favorites.reload, recent.reload, showToast],
+    [showToast],
   );
 
   const remove = useCallback(
@@ -208,14 +190,13 @@ export function PanelWindow() {
       actingRef.current = true;
       try {
         await api.deleteItem(item.id);
-        await Promise.all([favorites.reload(), recent.reload()]);
       } catch (error) {
         showToast(String(error));
       } finally {
         actingRef.current = false;
       }
     },
-    [favorites.reload, recent.reload, showToast],
+    [showToast],
   );
 
   useEffect(() => {
@@ -224,12 +205,16 @@ export function PanelWindow() {
       // otherwise Enter to confirm a candidate would paste and close the panel.
       if (event.isComposing || event.keyCode === 229) return;
 
+      if (event.key === "Backspace") return;
+      if (event.target instanceof HTMLButtonElement && event.key === "Enter") {
+        if (event.repeat) event.preventDefault();
+        return;
+      }
       const target = event.target as HTMLElement;
       const typing =
         target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
       const deleteIntent = isPanelDeleteKey(event.key, typing, query.length > 0);
-      // Backspace/Delete inside a non-empty search box must stay a text edit.
-      if ((event.key === "Delete" || event.key === "Backspace") && !deleteIntent) {
+      if (event.key === "Delete" && !deleteIntent) {
         return;
       }
       const favoriteShortcut =
@@ -239,7 +224,7 @@ export function PanelWindow() {
 
       const actionable =
         event.key === "Enter" || deleteIntent || favoriteShortcut || topShortcut;
-      if (actionable && listBusy) {
+      if (actionable && (listBusy || error)) {
         event.preventDefault();
         return;
       }
@@ -295,6 +280,7 @@ export function PanelWindow() {
     selectedItem,
     query,
     listBusy,
+    error,
     useItem,
     copyItem,
     togglePin,
@@ -302,152 +288,110 @@ export function PanelWindow() {
     remove,
   ]);
 
+  const clearSearch = () => {
+    setQuery("");
+    setSelectedId(null);
+    inputRef.current?.focus();
+  };
+  const canAct = !listBusy && !!selectedItem;
+  const renderItem = (item: ItemPreview, favorite: boolean) => (
+    <button
+      key={item.id}
+      data-id={item.id}
+      data-selected={selectedId === item.id}
+      disabled={listBusy}
+      onClick={() => void useItem(item)}
+      className={favorite ? "clip-choice favorite-card" : "clip-choice recent-row"}
+    >
+      <Thumb item={item} className="size-9 shrink-0" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-medium">
+          {item.kind === "image" ? `图片 · ${item.width} × ${item.height}` : item.preview}
+        </span>
+        <span className="mt-0.5 block truncate text-[11px] text-[var(--muted)]">
+          {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
+        </span>
+      </span>
+      {item.topped && <Pin size={13} className="shrink-0 fill-current text-[var(--accent)]" />}
+    </button>
+  );
+
   return (
-    <div className="relative flex h-full flex-col overflow-hidden bg-[var(--panel)] text-[var(--text)]">
-      <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3">
-        <Search size={16} className="shrink-0 text-[var(--muted)]" />
+    <div className="relative flex h-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] text-[var(--text)]">
+      <div className="flex items-center gap-2.5 border-b border-[var(--border)] px-4 py-3">
+        <Search size={17} className="shrink-0 text-[var(--accent)]" />
         <input
           ref={inputRef}
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => { setQuery(event.target.value); setSelectedId(null); }}
           placeholder="搜索剪贴板历史…"
-          className="w-full min-w-0 bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
+          aria-label="搜索剪贴板历史"
+          className="min-w-0 flex-1 bg-transparent text-sm outline-none"
         />
-        {settings?.paused && (
-          <span
-            role="status"
-            aria-live="polite"
-            className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-700"
-          >
-            已暂停
-          </span>
-        )}
-        <span className="max-w-[9rem] shrink-0 truncate rounded border border-[var(--border)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-          {settings?.hotkey ?? "Ctrl+Shift+V"}
-        </span>
+        {query && <button className="icon-btn" aria-label="清空搜索" onClick={clearSearch}><X size={15} /></button>}
+        {settings?.paused && <span role="status" className="text-xs text-amber-700">已暂停</span>}
+        <kbd className="max-w-32 truncate">{settings?.hotkey ?? "Ctrl+Shift+V"}</kbd>
       </div>
 
-      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
-        {favorites.items.length > 0 && (
-          <div className="px-4 pt-3">
-            <div className="mb-2 text-[11px] font-medium text-[var(--muted)]">收藏</div>
-            <div className="flex gap-2 overflow-x-auto pb-1">
-              {favorites.items.map((item) => (
-                <button
-                  key={item.id}
-                  data-id={item.id}
-                  onClick={() => {
-                    setSelectedId(item.id);
-                    void useItem(item);
-                  }}
-                  className={`flex w-44 shrink-0 flex-col gap-1 rounded-lg border p-2 text-left ${
-                    selectedId === item.id
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]"
-                      : "border-[var(--border)] hover:bg-[var(--hover)]"
-                  }`}
-                >
-                  <Thumb item={item} className="h-16 w-full" />
-                  <span className="truncate text-xs">{item.preview}</span>
-                  <span className="flex min-w-0 items-center gap-1 text-[10px] text-[var(--muted)]">
-                    {item.topped && (
-                      <Pin size={10} className="shrink-0 fill-current text-[var(--accent)]" />
-                    )}
-                    <span className="min-w-0 truncate">
-                      {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
-                    </span>
-                  </span>
-                </button>
-              ))}
-            </div>
+      <div ref={scrollRef} aria-busy={listBusy} className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+        {error ? (
+          <div className="empty-state">
+            <p>历史记录加载失败</p>
+            <button className="text-[var(--accent)]" onClick={() => void Promise.all([favorites.reload(), recent.reload()])}>重新加载</button>
           </div>
-        )}
-
-        <div className="px-4 pt-3 pb-1 text-[11px] font-medium text-[var(--muted)]">最近</div>
-
-        {visible.length === 0 ? (
-          <div className="flex h-52 flex-col items-center justify-center gap-2 text-[var(--muted)]">
-            <Search size={28} />
-            {recent.loading ? (
-              <p className="text-sm">加载中…</p>
-            ) : query.trim() ? (
-              <p className="text-sm">没有匹配的内容</p>
-            ) : (
-              <>
-                <p className="text-sm">没有找到内容</p>
-                <p className="text-xs">复制任意文字或图片后，会出现在这里</p>
-              </>
-            )}
+        ) : visible.length === 0 ? (
+          <div className="empty-state">
+            <Search size={24} />
+            <p>{listBusy ? "正在搜索…" : query.trim() ? "没有匹配的内容" : "复制文字或图片后，记录会出现在这里"}</p>
           </div>
         ) : (
-          <div className="px-2 pb-2">
-            {recentWithoutFavorites.map((item) => (
-              <button
-                key={item.id}
-                data-id={item.id}
-                onClick={() => {
-                  setSelectedId(item.id);
-                  void useItem(item);
-                }}
-                className={`flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left ${
-                  selectedId === item.id
-                    ? "bg-[var(--accent-soft)]"
-                    : "hover:bg-[var(--hover)]"
-                }`}
-              >
-                <Thumb item={item} className="h-10 w-12 shrink-0" />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm">{item.preview}</span>
-                  <span className="block truncate text-[11px] text-[var(--muted)]">
-                    {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
-                  </span>
-                </span>
-                <span className="flex shrink-0 items-center gap-1">
-                  {item.topped && (
-                    <Pin size={12} className="fill-current text-[var(--accent)]" />
+          <>
+            {favorites.items.length > 0 && (
+              <>
+                <div className="section-title">
+                  <Star size={13} className="fill-amber-400 text-amber-400" />收藏
+                  <span>{favorites.total}</span>
+                  {favorites.total > favorites.items.length && (
+                    <button className="ml-auto text-[var(--accent)]" disabled={listBusy} onClick={favorites.loadMore}>加载更多</button>
                   )}
-                  {item.pinned && (
-                    <Star size={12} className="fill-amber-400 text-amber-500" />
-                  )}
-                </span>
-              </button>
-            ))}
-          </div>
+                </div>
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {favorites.items.map((item) => renderItem(item, true))}
+                </div>
+              </>
+            )}
+            {rows.length > 0 && (
+              <>
+                <div className="section-title">
+                  <Clock3 size={13} />{query.trim() ? "搜索结果" : "最近"} <span>{recent.total}</span>
+                </div>
+                {rows.map((item) => renderItem(item, false))}
+                {recent.total > recent.items.length && (
+                  <button className="w-full py-2 text-xs text-[var(--accent)]" disabled={listBusy} onClick={recent.loadMore}>加载更多</button>
+                )}
+              </>
+            )}
+          </>
         )}
       </div>
 
-      <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-2 text-[11px] text-[var(--muted)]">
-        <span>↑↓ 选择 · 单击/Enter 粘贴 · Ctrl+Enter 复制</span>
-        <span className="flex items-center gap-3">
-          <button
-            onClick={() => void toggleTop(selectedItem)}
-            title={selectedItem?.topped ? "取消置顶（Ctrl+P）" : "置顶（Ctrl+P）"}
-            aria-label={selectedItem?.topped ? "取消置顶" : "置顶"}
-            aria-pressed={selectedItem?.topped ?? false}
-            className={`hover:text-[var(--text)] ${
-              selectedItem?.topped ? "text-[var(--accent)]" : ""
-            }`}
-          >
-            <Pin size={13} />
+      <div className="flex items-center gap-1 border-t border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-[11px] text-[var(--muted)]">
+        <kbd>↑↓</kbd>选择 <kbd>Enter</kbd>{settings?.autoPaste ? "粘贴" : "复制"}
+        <kbd>Ctrl+Enter</kbd>复制
+        <kbd>Esc</kbd>关闭
+        <div className="ml-auto flex">
+          <button disabled={!canAct} className="icon-btn" onClick={() => void toggleTop(selectedItem)}
+            title={selectedItem?.topped ? "取消置顶（Ctrl+P）" : "置顶（Ctrl+P）"} aria-pressed={!!selectedItem?.topped}>
+            <Pin size={15} className={selectedItem?.topped ? "fill-current text-[var(--accent)]" : ""} />
           </button>
-          <button
-            onClick={() => void togglePin(selectedItem)}
-            title={selectedItem?.pinned ? "取消收藏（Ctrl+D）" : "收藏（Ctrl+D）"}
-            aria-label={selectedItem?.pinned ? "取消收藏" : "收藏"}
-            className={`hover:text-[var(--text)] ${
-              selectedItem?.pinned ? "text-amber-500" : ""
-            }`}
-          >
-            <Star size={13} />
+          <button disabled={!canAct} className="icon-btn" onClick={() => void togglePin(selectedItem)}
+            title={selectedItem?.pinned ? "取消收藏（Ctrl+D）" : "收藏（Ctrl+D）"} aria-pressed={!!selectedItem?.pinned}>
+            <Star size={16} className={selectedItem?.pinned ? "fill-amber-400 text-amber-400" : ""} />
           </button>
-          <button
-            onClick={() => void remove(selectedItem)}
-            title="删除"
-            className="hover:text-[var(--text)]"
-          >
-            <Trash2 size={13} />
+          <button disabled={!canAct} className="icon-btn danger" onClick={() => void remove(selectedItem)} title="删除（Delete）">
+            <Trash2 size={15} />
           </button>
-          <span>Esc 关闭</span>
-        </span>
+        </div>
       </div>
 
       <Toast message={toast} />

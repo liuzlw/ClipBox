@@ -14,6 +14,7 @@ export interface ListParams {
   kind?: "text" | "image";
   source?: string;
   pinnedOnly?: boolean;
+  excludePinned?: boolean;
   offset: number;
   limit: number;
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Search, Settings, Trash2 } from "lucide-react";
+import { Pause, Play, Search, Trash2, X } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { toggleOrdered } from "../../lib/selection";
 import { useItems } from "../../hooks/useItems";
@@ -11,7 +11,8 @@ import { ContextMenu, type MenuAction } from "../../components/ContextMenu";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { Toast } from "../../components/Toast";
 import { ItemList } from "./ItemList";
-import { Sidebar } from "./Sidebar";
+import { friendlySource } from "../../lib/format";
+import { CATEGORIES, Sidebar } from "./Sidebar";
 import { SettingsPage } from "./SettingsPage";
 import { DetailOverlay } from "./DetailOverlay";
 
@@ -50,6 +51,7 @@ export function MainWindow() {
 
   // Selection is only valid while the item is in the currently visible list.
   const selectedItem = items.find((item) => item.id === selectedId);
+  const heading = source ? friendlySource(source) : CATEGORIES.find((entry) => entry.key === category)?.label;
   const hasFilter =
     query.trim().length > 0 || category !== "all" || source !== null;
 
@@ -67,6 +69,13 @@ export function MainWindow() {
       if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     };
   }, []);
+
+  const changeSearch = (value: string) => {
+    setQuery(value);
+    setSelectedId(null);
+    setCheckedIds([]);
+    setMenu(null);
+  };
 
   const openSettings = useCallback(() => {
     setMenu(null);
@@ -193,6 +202,7 @@ export function MainWindow() {
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.repeat) return;
       if (detail) {
         if (event.key === "Escape") setDetail(null);
         return;
@@ -215,6 +225,7 @@ export function MainWindow() {
         !typing &&
         view === "history" &&
         !confirmClear &&
+        !loading &&
         !detail &&
         selectedItem
       ) {
@@ -224,7 +235,7 @@ export function MainWindow() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selectedItem, deleteItem, view, confirmClear, openSettings, detail]);
+  }, [selectedItem, deleteItem, view, confirmClear, openSettings, detail, loading]);
 
   const actions: MenuAction[] = menu
     ? [
@@ -252,6 +263,7 @@ export function MainWindow() {
         category={category}
         source={source}
         sources={sources}
+        onSettings={openSettings}
         onChangeCategory={(next) => {
           setCategory(next);
           setSource(null);
@@ -268,52 +280,57 @@ export function MainWindow() {
         }}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-3">
-          <div className="flex min-w-0 flex-1 items-center gap-2 rounded-lg bg-[var(--hover)] px-3 py-2">
-            <Search size={16} className="shrink-0 text-[var(--muted)]" />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
-                setSelectedId(null);
-                setCheckedIds([]);
-                setMenu(null);
-              }}
-              placeholder="搜索文本内容…"
-              className="w-full bg-transparent text-sm outline-none placeholder:text-[var(--muted)]"
-            />
-          </div>
-          {settings?.paused && (
-            <span className="rounded-full bg-amber-100 px-2 py-1 text-[11px] text-amber-700">
-              已暂停记录
-            </span>
-          )}
+      <div className="flex min-w-0 flex-1 flex-col bg-[var(--panel)]">
+        <header className="flex min-h-[68px] items-center gap-2 border-b border-[var(--border)] px-5">
+          <h1 className="min-w-0 truncate text-lg font-semibold" title={heading}>{heading}</h1>
+          <span className="count-badge">{total}</span>
+          <button
+            className="recording ml-auto"
+            aria-pressed={settings?.paused}
+            aria-label="暂停记录"
+            disabled={!settings}
+            title={settings?.paused ? "恢复记录" : "暂停记录"}
+            onClick={() => void api.setPaused(!settings?.paused).catch((reason) => showToast(String(reason)))}
+          >
+            {settings?.paused ? <Play size={13} /> : <Pause size={13} />}
+            {settings?.paused ? "已暂停" : "记录中"}
+          </button>
           <button
             onClick={() => setConfirmClear(true)}
             title="清空历史"
             aria-label="清空历史"
-            className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-red-500"
+            className="icon-btn danger"
           >
-            <Trash2 size={18} />
-          </button>
-          <button
-            onClick={openSettings}
-            title="设置"
-            aria-label="设置"
-            className="rounded-lg p-2 text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
-          >
-            <Settings size={18} />
+            <Trash2 size={16} />
           </button>
         </header>
+        <div className="mx-5 mt-4 mb-2 flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-[var(--muted)] focus-within:border-[var(--accent)] focus-within:bg-[var(--panel)]">
+          <Search size={16} className="shrink-0" />
+          <input
+            ref={searchRef}
+            value={query}
+            onChange={(event) => changeSearch(event.target.value)}
+            aria-label="搜索文本内容"
+            placeholder="搜索文本内容…"
+            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text)] outline-none"
+          />
+          {query ? (
+            <button
+              aria-label="清空搜索"
+              onClick={() => {
+                changeSearch("");
+                searchRef.current?.focus();
+              }}
+            ><X size={16} /></button>
+          ) : <kbd>Ctrl+F</kbd>}
+        </div>
 
         {checkedIds.length > 0 && (
           <div className="flex items-center gap-3 border-b border-[var(--border)] bg-[var(--panel)] px-4 py-2 text-xs">
             <span className="text-[var(--muted)]">已选 {checkedIds.length} 条</span>
             <button
               onClick={() => void copyChecked()}
-              className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white hover:opacity-90"
+              className="rounded-lg bg-[var(--primary)] px-3 py-1.5 text-white hover:opacity-90"
             >
               合并复制
             </button>
@@ -335,6 +352,7 @@ export function MainWindow() {
           checkedIds={checkedIds}
           onSelect={setSelectedId}
           onToggleCheck={toggleCheck}
+          onTogglePin={(item) => void togglePin(item)}
           onToggleTop={(item) => void toggleTop(item)}
           onOpen={(item) => void copyItem(item)}
           onContextMenu={(event, item) => {

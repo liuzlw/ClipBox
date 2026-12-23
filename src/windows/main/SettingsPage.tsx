@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowLeft, FolderOpen, Trash2 } from "lucide-react";
+import { ArrowLeft, Database, FolderOpen, History, ShieldCheck, SlidersHorizontal, Trash2, type LucideIcon } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { formatBytes } from "../../lib/format";
 import { applyTheme } from "../../lib/theme";
@@ -152,11 +152,11 @@ export function SettingsPage({
           <ArrowLeft size={16} />
           返回
         </button>
-        <span className="text-sm font-medium">设置</span>
+        <span className="text-lg font-semibold">设置</span>
         <button
           onClick={() => void save()}
           disabled={saving || !view}
-          className="ml-auto rounded-lg bg-[var(--accent)] px-4 py-1.5 text-sm text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+          className="ml-auto rounded-lg bg-[var(--primary)] px-4 py-1.5 text-sm text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {saving ? "保存中…" : "保存"}
         </button>
@@ -189,10 +189,10 @@ export function SettingsPage({
                 </div>
               )}
 
-              <Section title="通用">
+              <Section icon={SlidersHorizontal} title="通用">
                 <Row
                   label="全局热键"
-                  hint="例如 Ctrl+Shift+V；冲突时请更换"
+                  hint="例如 Ctrl+Shift+V，冲突时请更换"
                   htmlFor={hotkeyId}
                   describedBy={hotkeyHintId}
                 >
@@ -248,7 +248,7 @@ export function SettingsPage({
                 </Row>
               </Section>
 
-              <Section title="保留策略">
+              <Section icon={History} title="保留策略">
                 <Row
                   label="最多保留条数"
                   hint="100–5000，收藏项不受限制"
@@ -296,7 +296,7 @@ export function SettingsPage({
                 </Row>
               </Section>
 
-              <Section title="敏感内容">
+              <Section icon={ShieldCheck} title="敏感内容">
                 <Row
                   label="不记录以下应用"
                   hint="每行一个进程名，大小写不敏感"
@@ -314,7 +314,7 @@ export function SettingsPage({
                 </Row>
               </Section>
 
-              <Section title="存储">
+              <Section icon={Database} title="存储">
                 <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-5">
                   <Stat label="总条目" value={stats ? String(stats.total) : "—"} />
                   <Stat label="文本" value={stats ? String(stats.textCount) : "—"} />
@@ -371,11 +371,11 @@ export function SettingsPage({
   );
 }
 
-function Section({ title, children }: { title: string; children: ReactNode }) {
+function Section({ title, icon: Icon, children }: { title: string; icon: LucideIcon; children: ReactNode }) {
   return (
     <section className="rounded-xl border border-[var(--border)] bg-[var(--panel)] p-4">
-      <h2 className="mb-3 text-sm font-semibold">{title}</h2>
-      <div className="space-y-3">{children}</div>
+      <h2 className="mb-4 flex items-center gap-2 border-b border-[var(--border)] pb-3 text-[15px] font-semibold"><Icon size={17} className="text-[var(--accent)]" />{title}</h2>
+      <div className="space-y-4">{children}</div>
     </section>
   );
 }
@@ -394,18 +394,18 @@ function Row({
   children: ReactNode;
 }) {
   return (
-    <div className="flex items-start justify-between gap-4">
+    <div className="flex items-center justify-between gap-4">
       <div className="min-w-0">
         <label htmlFor={htmlFor} className="text-sm">
           {label}
         </label>
         {hint && (
-          <div id={describedBy} className="mt-0.5 text-[11px] text-[var(--muted)]">
+          <div id={describedBy} className="mt-0.5 text-xs text-[var(--muted)]">
             {hint}
           </div>
         )}
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="shrink-0 has-[textarea]:w-1/2">{children}</div>
     </div>
   );
 }
@@ -428,7 +428,7 @@ function Toggle({
       id={id}
       onClick={() => onChange(!checked)}
       className={`relative h-6 w-11 rounded-full transition ${
-        checked ? "bg-[var(--accent)]" : "bg-[var(--border)]"
+        checked ? "bg-[var(--primary)]" : "bg-[var(--border)]"
       }`}
       role="switch"
       aria-checked={checked}
@@ -476,7 +476,7 @@ function NumberInput({
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-lg bg-[var(--hover)] p-3">
-      <div className="text-[11px] text-[var(--muted)]">{label}</div>
+      <div className="text-xs text-[var(--muted)]">{label}</div>
       <div className="mt-1 text-base font-semibold">{value}</div>
     </div>
   );

@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const PREVIEW_COLUMNS: &str = "id, kind, CASE WHEN kind='text' THEN COALESCE(substr(content,1,200),'') ELSE COALESCE(source_app,'图片') END, thumb_path, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at, topped";
 
-const FILTER_SQL: &str = r#"(?1 IS NULL OR content LIKE '%' || ?1 || '%' ESCAPE '\') AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR source_app = ?3) AND (?4 = 0 OR pinned = 1)"#;
+const FILTER_SQL: &str = r#"(?1 IS NULL OR content LIKE '%' || ?1 || '%' ESCAPE '\') AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR source_app = ?3) AND (?4 IS NULL OR pinned = ?4)"#;
 
 fn escape_like(input: &str) -> String {
     input
@@ -36,6 +36,8 @@ fn row_to_preview(row: &Row<'_>) -> rusqlite::Result<ItemPreview> {
 
 // hash is content-derived, so kind/content/image geometry never change on conflict.
 pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i64> {
+    // Keep previous formats on plain copies. When only one format is new,
+    // retain its counterpart only if both still fit the combined budget.
     conn.query_row(
         "INSERT INTO item (kind, content, image_path, thumb_path, hash, source_app, source_title, width, height, size_bytes, pinned, created_at, updated_at, html, rtf)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?11, ?12, ?13)
@@ -43,16 +45,18 @@ pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i
            updated_at = excluded.updated_at,
            source_app = excluded.source_app,
            source_title = excluded.source_title,
-           html = COALESCE(excluded.html, item.html),
-           rtf = COALESCE(excluded.rtf, item.rtf),
-           size_bytes = CASE
-             WHEN item.kind = 'text' THEN
-               COALESCE(length(CAST(COALESCE(excluded.content, item.content) AS BLOB)), 0)
-               + COALESCE(length(COALESCE(excluded.html, item.html)), 0)
-               + COALESCE(length(COALESCE(excluded.rtf, item.rtf)), 0)
-             WHEN excluded.html IS NULL AND excluded.rtf IS NULL THEN item.size_bytes
-             ELSE excluded.size_bytes
-           END
+           (html, rtf, size_bytes) = (
+             SELECT
+               CASE WHEN rich_bytes <= ?14 THEN COALESCE(excluded.html, item.html) ELSE excluded.html END,
+               CASE WHEN rich_bytes <= ?14 THEN COALESCE(excluded.rtf, item.rtf) ELSE excluded.rtf END,
+               CASE WHEN item.kind = 'image' THEN item.size_bytes
+                    WHEN rich_bytes <= ?14 THEN length(CAST(item.content AS BLOB)) + rich_bytes
+                    ELSE excluded.size_bytes END
+             FROM (
+               SELECT COALESCE(length(COALESCE(excluded.html, item.html)), 0)
+                    + COALESCE(length(COALESCE(excluded.rtf, item.rtf)), 0) AS rich_bytes
+             )
+           )
          RETURNING id",
         params![
             &item.kind,
@@ -67,7 +71,8 @@ pub fn upsert(conn: &Connection, item: &NewItem, now: i64) -> rusqlite::Result<i
             item.size_bytes,
             now,
             item.html.as_deref(),
-            item.rtf.as_deref()
+            item.rtf.as_deref(),
+            crate::clip::read::MAX_RICH_BYTES as i64
         ],
         |row| row.get(0),
     )
@@ -143,7 +148,13 @@ pub fn list(
     let query = filter.query.as_deref().map(escape_like);
     let kind = filter.kind.as_deref();
     let source = filter.source.as_deref();
-    let pinned_only = if filter.pinned_only { 1i64 } else { 0i64 };
+    let pinned = if filter.pinned_only {
+        Some(true)
+    } else if filter.exclude_pinned {
+        Some(false)
+    } else {
+        None
+    };
 
     let sql = format!(
         "SELECT {PREVIEW_COLUMNS} FROM item WHERE {FILTER_SQL} ORDER BY pinned DESC, topped DESC, updated_at DESC, id DESC LIMIT ?5 OFFSET ?6"
@@ -151,14 +162,14 @@ pub fn list(
     let mut stmt = conn.prepare(&sql)?;
     let items = stmt
         .query_map(
-            params![query.as_deref(), kind, source, pinned_only, limit, offset],
+            params![query.as_deref(), kind, source, pinned, limit, offset],
             row_to_preview,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let total: i64 = conn.query_row(
         &format!("SELECT COUNT(*) FROM item WHERE {FILTER_SQL}"),
-        params![query.as_deref(), kind, source, pinned_only],
+        params![query.as_deref(), kind, source, pinned],
         |row| row.get(0),
     )?;
 
@@ -304,6 +315,36 @@ fn image_item(hash: &str, source_app: Option<&str>) -> NewItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_page_excludes_favorites_before_applying_limit() {
+        let (_dir, conn) = setup();
+        for n in 0..100 {
+            let id = upsert(&conn, &text_item(&n.to_string(), "favorite"), n).unwrap();
+            set_pinned(&conn, id, true).unwrap();
+        }
+        let id = upsert(&conn, &text_item("latest", "new"), 101).unwrap();
+        let filter: ListFilter = serde_json::from_str(r#"{"excludePinned":true}"#).unwrap();
+        let page = list(&conn, &filter, 0, 100).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, id);
+    }
+
+    #[test]
+    fn oversized_rich_merge_keeps_only_the_incoming_formats() {
+        let (_dir, conn) = setup();
+        let mut item = text_item("same", "abc");
+        item.html = Some(vec![1; 9 * 1024 * 1024]);
+        let id = upsert(&conn, &item, 1).unwrap();
+        item.html = None;
+        item.rtf = Some(vec![2; 9 * 1024 * 1024]);
+        item.size_bytes = Some(9437187);
+        upsert(&conn, &item, 2).unwrap();
+        let (detail, rich) = get_with_rich(&conn, id).unwrap().unwrap();
+        assert!(rich.html.is_none());
+        assert_eq!(rich.rtf, item.rtf);
+        assert_eq!(detail.base.size_bytes, Some(9437187));
+    }
 
     #[test]
     fn upsert_dedupes_and_updates_time() {

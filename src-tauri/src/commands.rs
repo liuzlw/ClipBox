@@ -19,6 +19,7 @@ pub struct ListParams {
     pub kind: Option<String>,
     pub source: Option<String>,
     pub pinned_only: bool,
+    pub exclude_pinned: bool,
     pub offset: i64,
     pub limit: i64,
 }
@@ -30,6 +31,7 @@ impl Default for ListParams {
             kind: None,
             source: None,
             pinned_only: false,
+            exclude_pinned: false,
             offset: 0,
             limit: 100,
         }
@@ -75,6 +77,7 @@ pub fn list_items(state: State<'_, AppState>, params: ListParams) -> Result<Item
         kind: params.kind.filter(|kind| kind == "text" || kind == "image"),
         source: params.source.filter(|source| !source.is_empty()),
         pinned_only: params.pinned_only,
+        exclude_pinned: params.exclude_pinned,
     };
     let connection = state
         .db
@@ -246,6 +249,9 @@ pub fn copy_items(
         return Err(error);
     }
 
+    if state.is_paused() {
+        return Ok(count);
+    }
     if record_text.len() > crate::clip::read::MAX_TEXT_BYTES {
         watcher::emit_storage_error(
             &app,
@@ -261,18 +267,25 @@ pub fn copy_items(
     // The merged text is new content that exists nowhere else in the history,
     // so record it explicitly. The own-write hash registered above keeps the
     // watcher from inserting a duplicate of this same clipboard write.
-    let stored = match state.db.lock() {
-        Ok(connection) => store_merged_text(&connection, &record_text, &hash, crate::now_ms())
-            .map_err(|error| error.to_string()),
-        Err(_) => Err("db lock poisoned".to_string()),
-    };
-    match stored {
-        Ok(_) => {
-            let _ = app.emit("items://changed", serde_json::json!({ "reason": "insert" }));
-        }
-        Err(error) => watcher::emit_storage_error(&app, &format!("合并记录失败: {error}")),
+    match record_merge(&state, &record_text, &hash) {
+        Ok(false) => return Ok(count),
+        Err(error) => watcher::emit_storage_error(&app, &error),
+        Ok(true) => {}
     }
+    let _ = app.emit("items://changed", serde_json::json!({ "reason": "insert" }));
     Ok(count)
+}
+
+fn record_merge(state: &AppState, text: &str, hash: &str) -> Result<bool, String> {
+    let connection = state.db.lock().map_err(|_| "数据库不可用".to_string())?;
+    if state.is_paused() {
+        return Ok(false);
+    }
+    store_merged_text(&connection, text, hash, crate::now_ms())
+        .map_err(|e| format!("合并记录失败：{e}"))?;
+    drop(connection);
+    watcher::maybe_cleanup(state)?;
+    Ok(true)
 }
 
 fn store_merged_text(
@@ -646,6 +659,31 @@ mod tests {
             merge_text_rows(&[None, text_row("image", None)]).unwrap_err(),
             "没有可合并的文本内容"
         );
+    }
+
+    fn merge_state(dir: &Path) -> AppState {
+        let conn = crate::db::open(&dir.join("test.db")).unwrap();
+        AppState::new(conn, dir.to_owned(), Settings::default())
+    }
+
+    #[test]
+    fn paused_merge_leaves_history_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = merge_state(dir.path());
+        state.set_paused(true);
+        assert!(!record_merge(&state, "abc", "h").unwrap());
+        assert!(!db::repo::exists(&state.db.lock().unwrap(), "h").unwrap());
+    }
+
+    #[test]
+    fn merged_insert_cleans_expired_items_when_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = merge_state(dir.path());
+        store_merged_text(&state.db.lock().unwrap(), "expired", "old", 1).unwrap();
+        assert!(record_merge(&state, "new", "new").unwrap());
+        let conn = state.db.lock().unwrap();
+        assert!(!db::repo::exists(&conn, "old").unwrap());
+        assert!(db::repo::exists(&conn, "new").unwrap());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { ImageIcon, Type } from "lucide-react";
+import { FileText, ImageIcon, Link2 } from "lucide-react";
 import type { ItemPreview } from "../lib/types";
 
 export function Thumb({
@@ -20,15 +20,17 @@ export function Thumb({
         loading="lazy"
         decoding="async"
         onError={() => setFailed(true)}
-        className={`rounded object-cover ${className}`}
+        className={`rounded-lg object-cover ${className}`}
       />
     );
   }
+  const link = /^https?:\/\//i.test(item.preview.trimStart());
+  const Icon = item.kind === "image" ? ImageIcon : link ? Link2 : FileText;
   return (
     <div
-      className={`flex items-center justify-center rounded bg-[var(--hover)] text-[var(--muted)] ${className}`}
+      className={`clip-icon ${link ? "link" : item.kind} ${className}`}
     >
-      {item.kind === "image" ? <ImageIcon size={16} /> : <Type size={16} />}
+      <Icon size={18} />
     </div>
   );
 }

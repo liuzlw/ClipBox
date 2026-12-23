@@ -11,7 +11,10 @@ use crate::{logging, now_ms, storage};
 
 pub fn spawn(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut master = match Master::new(Handler { app }) {
+        let mut master = match Master::new(Handler {
+            app,
+            last_sequence: None,
+        }) {
             Ok(master) => master,
             Err(error) => {
                 logging::line(&format!("clipboard watcher start failed: {error}"));
@@ -26,16 +29,26 @@ pub fn spawn(app: AppHandle) {
 
 struct Handler {
     app: AppHandle,
+    last_sequence: Option<u32>,
 }
 
 impl ClipboardHandler for Handler {
     fn on_clipboard_change(&mut self) -> CallbackResult {
         // Capture the foreground app before the settle delay: a password
         // manager may hide itself and return focus elsewhere while we wait.
+        let sequence = clipboard_sequence();
         let source = clip::source::foreground();
+        // Several queued WM_CLIPBOARDUPDATE messages can reference one snapshot.
+        if sequence != 0 && self.last_sequence == Some(sequence) {
+            return CallbackResult::Next;
+        }
+        self.last_sequence = Some(sequence);
+        if self.app.state::<AppState>().is_paused() {
+            return CallbackResult::Next;
+        }
         let source_app = source.as_ref().and_then(|info| info.app.clone());
         std::thread::sleep(Duration::from_millis(100));
-        if let Err(error) = process(&self.app, source) {
+        if let Err(error) = process(&self.app, source, sequence) {
             let message = match source_app {
                 Some(app) => format!("记录失败 ({app}): {error}"),
                 None => format!("记录失败: {error}"),
@@ -142,7 +155,36 @@ fn prepare_image_png(
     Ok(PreparedPng::Encoded(png))
 }
 
-fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<(), String> {
+#[cfg(windows)]
+fn clipboard_sequence() -> u32 {
+    // SAFETY: this Win32 query takes no handles or pointers.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+fn clipboard_sequence() -> u32 {
+    0
+}
+
+// A newer Windows notification is queued separately. Do not attribute its
+// data to the source captured for this event, even if it changed mid-read.
+fn read_if_current<T>(
+    sequence: u32,
+    current: impl Fn() -> u32,
+    read: impl FnOnce() -> T,
+) -> Option<T> {
+    if current() != sequence {
+        return None;
+    }
+    let payload = read();
+    (current() == sequence).then_some(payload)
+}
+
+fn process(
+    app: &AppHandle,
+    source: Option<clip::source::SourceInfo>,
+    sequence: u32,
+) -> Result<(), String> {
     let state = app.state::<AppState>();
     if state.is_paused() {
         log_event(source.as_ref(), "skipped", "reason=paused");
@@ -162,8 +204,13 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         return Ok(());
     }
 
-    let outcome = clip::read::read(clip::read::MAX_TEXT_BYTES)?;
-    let payload = match outcome {
+    let Some(outcome) = read_if_current(sequence, clipboard_sequence, || {
+        clip::read::read(clip::read::MAX_TEXT_BYTES)
+    }) else {
+        log_event(source.as_ref(), "skipped", "reason=clipboard_changed");
+        return Ok(());
+    };
+    let payload = match outcome? {
         clip::read::ReadOutcome::Payload(payload) => payload,
         outcome => {
             if let Some((result, detail)) = read_outcome_line(&outcome) {
@@ -263,6 +310,9 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
         },
     };
 
+    if state.is_paused() {
+        return Ok(());
+    }
     let mut created = Vec::new();
     let stored = (|| -> Result<bool, String> {
         let connection = state
@@ -317,61 +367,81 @@ fn process(app: &AppHandle, source: Option<clip::source::SourceInfo>) -> Result<
     };
     log_event(source.as_ref(), "stored", &detail);
 
+    if let Err(error) = maybe_cleanup(&state) {
+        emit_storage_error(app, &error);
+    }
     let _ = app.emit("items://changed", serde_json::json!({ "reason": "insert" }));
-    maybe_cleanup(app);
     Ok(())
 }
 
-fn maybe_cleanup(app: &AppHandle) {
-    let state = app.state::<AppState>();
+pub(crate) fn maybe_cleanup(state: &AppState) -> Result<(), String> {
     {
-        let runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        let mut runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if runtime.last_cleanup.elapsed() < Duration::from_secs(60) {
-            return;
+            return Ok(());
         }
+        runtime.last_cleanup = Instant::now();
     }
-    let settings = settings_snapshot(&state);
-    run_cleanup(app, &settings);
+    // The insert notification refreshes the list after any removals.
+    cleanup(state, &settings_snapshot(state)).map(|_| ())
 }
 
 pub fn run_cleanup(app: &AppHandle, settings: &Settings) {
     let state = app.state::<AppState>();
-    {
-        let mut runtime = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        runtime.last_cleanup = Instant::now();
-    }
-    // Remove the returned files while still holding the DB lock: a concurrent
-    // watcher insert of the same hash must not have its freshly written files
-    // unlinked by this cleanup pass.
-    let removed = {
-        let Ok(connection) = state.db.lock() else {
-            emit_storage_error(app, "清理失败: 数据库不可用");
-            return;
-        };
-        match db::cleanup::cleanup(&connection, now_ms(), settings.max_items, settings.max_days) {
-            Ok(files) => {
-                let removed = !files.is_empty();
-                for file in files {
-                    storage::remove(&state.data_dir, file.image_path.as_deref());
-                    storage::remove(&state.data_dir, file.thumb_path.as_deref());
-                }
-                removed
-            }
-            Err(error) => {
-                drop(connection);
-                emit_storage_error(app, &format!("清理失败: {error}"));
-                return;
-            }
+    state
+        .runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_cleanup = Instant::now();
+    match cleanup(&state, settings) {
+        Ok(true) => {
+            let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
         }
-    };
-    if removed {
-        let _ = app.emit("items://changed", serde_json::json!({ "reason": "delete" }));
+        Ok(false) => {}
+        Err(error) => emit_storage_error(app, &error),
     }
+}
+
+fn cleanup(state: &AppState, settings: &Settings) -> Result<bool, String> {
+    // Keep the DB locked until files are unlinked so the same hash cannot
+    // be reinserted while its files are being removed.
+    let connection = state
+        .db
+        .lock()
+        .map_err(|_| "清理失败：数据库不可用".to_string())?;
+    let files = db::cleanup::cleanup(&connection, now_ms(), settings.max_items, settings.max_days)
+        .map_err(|error| format!("清理失败：{error}"))?;
+    for file in &files {
+        storage::remove(&state.data_dir, file.image_path.as_deref());
+        storage::remove(&state.data_dir, file.thumb_path.as_deref());
+    }
+    Ok(!files.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_notification_does_not_read_new_content() {
+        let value = read_if_current(1, || 2, || panic!("stale read"));
+        assert!(value.is_none());
+    }
+
+    #[test]
+    fn change_during_read_discards_result() {
+        let current = std::cell::Cell::new(1);
+        let value = read_if_current(
+            1,
+            || current.get(),
+            || {
+                current.set(2);
+                "stale"
+            },
+        );
+        assert!(value.is_none());
+        assert_eq!(read_if_current(2, || current.get(), || "new"), Some("new"));
+    }
 
     #[test]
     fn event_line_includes_source_app_and_detail() {

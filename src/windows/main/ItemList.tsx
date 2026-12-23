@@ -1,4 +1,4 @@
-import { ImageIcon, Pin, Star } from "lucide-react";
+import { ClipboardList, Pin, Star } from "lucide-react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ItemPreview } from "../../lib/types";
 import { friendlySource, relativeTime } from "../../lib/format";
@@ -14,6 +14,7 @@ export function ItemList({
   onSelect,
   onToggleCheck,
   onToggleTop,
+  onTogglePin,
   onOpen,
   onContextMenu,
   onLoadMore,
@@ -26,6 +27,7 @@ export function ItemList({
   checkedIds: number[];
   onSelect: (id: number) => void;
   onToggleCheck: (item: ItemPreview, checked: boolean) => void;
+  onTogglePin: (item: ItemPreview) => void;
   onToggleTop: (item: ItemPreview) => void;
   onOpen: (item: ItemPreview) => void;
   onContextMenu: (event: ReactMouseEvent, item: ItemPreview) => void;
@@ -34,7 +36,7 @@ export function ItemList({
   if (items.length === 0) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 text-[var(--muted)]">
-        <ImageIcon size={32} />
+        <span className="empty-glyph"><ClipboardList size={30} /></span>
         {loading ? (
           <>
             <p className="text-sm">加载中…</p>
@@ -53,16 +55,16 @@ export function ItemList({
   }
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto p-2">
+    <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
       {items.map((item) => (
-        <div key={item.id} className="mb-1 flex items-center gap-2 pl-2">
+        <div key={item.id} className="history-row" data-selected={selectedId === item.id || checkedIds.includes(item.id)}>
           <span
             className="flex h-4 w-4 shrink-0 items-center justify-center"
             title={item.kind !== "text" ? "批量复制仅支持文本" : undefined}
           >
             <input
               type="checkbox"
-              className={`h-4 w-4 shrink-0 accent-[var(--accent)] ${
+              className={`size-3.5 shrink-0 accent-[var(--accent)] ${
                 item.kind !== "text" ? "pointer-events-none" : ""
               }`}
               checked={checkedIds.includes(item.id)}
@@ -80,23 +82,30 @@ export function ItemList({
             onClick={() => onSelect(item.id)}
             onDoubleClick={() => onOpen(item)}
             onContextMenu={(event) => onContextMenu(event, item)}
-            className={`flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-2 text-left ${
-              selectedId === item.id ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--hover)]"
-            }`}
+            className="flex min-w-0 flex-1 items-center gap-3 py-3 text-left"
           >
-            <Thumb item={item} className="h-11 w-14 shrink-0" />
+            <Thumb item={item} className="size-10 shrink-0" />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm">{item.preview}</span>
-              <span className="block truncate text-[11px] text-[var(--muted)]">
-                {friendlySource(item.sourceApp)} · {relativeTime(item.updatedAt)}
-                {item.kind === "image" && item.width && item.height
-                  ? ` · ${item.width}×${item.height}`
-                  : ""}
+              <span className="block truncate text-sm font-medium">
+                {item.kind === "image" ? "图片" : item.preview}
+              </span>
+              <span className="mt-1 block truncate text-xs text-[var(--muted)]">
+                {friendlySource(item.sourceApp)}
+                {item.kind === "image" && item.width && item.height ? ` · ${item.width} × ${item.height}` : ""}
               </span>
             </span>
-            {item.pinned && (
-              <Star size={14} className="shrink-0 fill-amber-400 text-amber-500" />
-            )}
+            <time className="shrink-0 text-xs text-[var(--muted)]" title={new Date(item.updatedAt).toLocaleString()}>
+              {relativeTime(item.updatedAt)}
+            </time>
+          </button>
+          <button
+            type="button"
+            onClick={() => onTogglePin(item)}
+            className="icon-btn row-tool"
+            aria-pressed={item.pinned}
+            title={item.pinned ? "取消收藏" : "收藏"}
+          >
+            <Star size={16} className={item.pinned ? "fill-amber-400 text-amber-400" : ""} />
           </button>
           <button
             type="button"
@@ -104,13 +113,9 @@ export function ItemList({
             aria-pressed={item.topped}
             aria-label={item.topped ? "取消置顶" : "置顶"}
             title={item.topped ? "取消置顶" : "置顶"}
-            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
-              item.topped
-                ? "text-[var(--accent)]"
-                : "text-[var(--muted)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
-            }`}
+            className="icon-btn row-tool"
           >
-            <Pin size={14} className={item.topped ? "fill-current" : ""} />
+            <Pin size={15} className={item.topped ? "fill-current text-[var(--accent)]" : ""} />
           </button>
         </div>
       ))}

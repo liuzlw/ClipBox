@@ -7,10 +7,10 @@ describe("isPanelDeleteKey", () => {
     expect(isPanelDeleteKey("d", false, true)).toBe(false);
   });
 
-  it("deletes with Delete or Backspace when not typing", () => {
+  it("never deletes on forwarded Backspace", () => {
     expect(isPanelDeleteKey("Delete", false, false)).toBe(true);
-    expect(isPanelDeleteKey("Backspace", false, false)).toBe(true);
-    expect(isPanelDeleteKey("Backspace", false, true)).toBe(true);
+    expect(isPanelDeleteKey("Backspace", false, false)).toBe(false);
+    expect(isPanelDeleteKey("Backspace", false, true)).toBe(false);
   });
 
   it("lets Delete and Backspace edit a non-empty query", () => {

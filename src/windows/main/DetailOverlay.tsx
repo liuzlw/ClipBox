@@ -147,8 +147,10 @@ export function DetailOverlay({
 
         <div className="flex items-center justify-between border-t border-[var(--border)] px-4 py-3 text-xs text-[var(--muted)]">
           <span>
-            {detail?.width && detail.height ? `${detail.width}×${detail.height}` : ""}
-            {detail?.sizeBytes ? ` · ${formatBytes(detail.sizeBytes)}` : ""}
+            {[
+              detail?.width && detail.height ? `${detail.width}×${detail.height}` : null,
+              detail?.sizeBytes ? formatBytes(detail.sizeBytes) : null,
+            ].filter(Boolean).join(" · ")}
           </span>
           <button
             type="button"
@@ -159,7 +161,7 @@ export function DetailOverlay({
                 .then(() => onToast("已复制到剪贴板"))
                 .catch((error) => onToast(String(error)));
             }}
-            className="flex items-center gap-1 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex items-center gap-1 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Copy size={14} />
             复制
