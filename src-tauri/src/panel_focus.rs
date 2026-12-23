@@ -98,14 +98,13 @@ enum KeyPlan {
     Pass,
 }
 
-/// Whether a foreground app and hotkey can use focus-preserving mode.
-pub fn should_preserve_focus(app: Option<&str>, hotkey: &str) -> bool {
+/// Focus policy depends on the editor, not on our accelerator parser.
+pub fn should_preserve_focus(app: Option<&str>) -> bool {
     let Some(app) = app else {
         return false;
     };
     let app = app.to_ascii_lowercase();
-    let known_editor = FOCUS_PRESERVING_APPS.contains(&app.as_str());
-    known_editor && parse_hotkey(hotkey).is_some()
+    FOCUS_PRESERVING_APPS.contains(&app.as_str())
 }
 
 fn parse_hotkey(input: &str) -> Option<HotkeyChord> {
@@ -292,6 +291,17 @@ fn plan_key(vk: u32, mods: u32, hotkey: HotkeyChord) -> KeyPlan {
     KeyPlan::Dismiss
 }
 
+// If Windows delivers a navigation key without invoking the low-level hook,
+// the editor must not receive it. Never reserve printable or destructive keys.
+#[cfg(any(windows, test))]
+const PANEL_KEYS: &[(u32, u32)] = &[
+    (keys::UP, 0),
+    (keys::DOWN, 0),
+    (keys::RETURN, 0),
+    (keys::RETURN, MOD_CONTROL),
+    (keys::ESCAPE, 0),
+];
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -304,18 +314,25 @@ mod imp {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HHOOK, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, SetForegroundWindow,
-        SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-        WS_EX_NOACTIVATE,
+        GetWindowThreadProcessId, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer, MA_NOACTIVATE,
+        MSLLHOOKSTRUCT, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetForegroundWindow, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+        UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WS_EX_NOACTIVATE,
     };
 
     struct HookState {
         app: AppHandle,
         panel: isize,
+        editor: isize,
+        registered: Vec<(i32, KeyPlan)>,
         hotkey: HotkeyChord,
         swallowed: [bool; 256],
     }
@@ -356,25 +373,45 @@ mod imp {
     /// the style must come from its focusable flag instead of being patched
     /// behind its back. Must be called on the main thread so the flag update is
     /// applied before the window is shown.
-    pub fn prepare_no_activate(app: &AppHandle) -> bool {
-        let Some(window) = app.get_webview_window("panel") else {
-            return false;
-        };
-        if window.set_focusable(false).is_err() {
-            return false;
+    pub fn show_passive(app: &AppHandle, editor: isize) -> Result<(), String> {
+        let window = app.get_webview_window("panel").ok_or("面板窗口不可用")?;
+        let panel = panel_hwnd(app).ok_or("面板句柄不可用")?;
+        window.set_focusable(false).map_err(|e| e.to_string())?;
+        if !has_no_activate(panel) {
+            return Err("无法启用非激活面板".into());
         }
-        if panel_hwnd(app).is_some_and(has_no_activate) {
-            true
-        } else {
-            let _ = window.set_focusable(true);
-            false
+        arm(app, panel, editor)?;
+        if editor == 0 || crate::paste::current_foreground() != editor {
+            return Err("编辑器焦点已变化".into());
+        }
+        // Tao's normal show uses SW_SHOW even for a non-focusable window.
+        // Keep its visibility flag off until the explicit handoff on typing.
+        // SAFETY: this is our live panel, on its owner thread.
+        unsafe {
+            SetWindowPos(
+                hwnd(panel),
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .map_err(|e| e.to_string())
         }
     }
 
-    /// Make the panel focusable again. Call this only while the panel is
-    /// hidden, or when focus is intentionally being handed to the panel.
-    pub fn restore_focusable(app: &AppHandle) {
+    pub fn hide(app: &AppHandle) {
+        suspend(app);
         if let Some(window) = app.get_webview_window("panel") {
+            if let Some(panel) = panel_hwnd(app).filter(|p| has_no_activate(*p)) {
+                // Pair the native passive show with a native hide. Tao still
+                // considers this window hidden and may skip its own hide.
+                unsafe {
+                    let _ = ShowWindow(hwnd(panel), SW_HIDE);
+                }
+            }
+            let _ = window.hide();
             let _ = window.set_focusable(true);
         }
     }
@@ -420,6 +457,52 @@ mod imp {
         }
     }
 
+    const SUBCLASS_ID: usize = 0x4342;
+    const FIRST_KEY_ID: i32 = 0x4300;
+
+    // SAFETY: installed only on our panel's owner thread. Never hold the state
+    // lock across Tauri calls or the next window procedure (both may reenter).
+    unsafe extern "system" fn panel_proc(
+        window: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if ACTIVE.load(Ordering::Acquire) {
+            if msg == WM_MOUSEACTIVATE {
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
+            if (msg == WM_TIMER && w.0 == SUBCLASS_ID) || msg == WM_HOTKEY {
+                let snapshot = state().as_ref().map(|s| {
+                    (
+                        s.app.clone(),
+                        s.editor,
+                        s.registered
+                            .iter()
+                            .find(|(id, _)| *id as usize == w.0)
+                            .map(|(_, plan)| *plan),
+                    )
+                });
+                if let Some((app, editor, action)) = snapshot {
+                    if crate::paste::current_foreground() != editor {
+                        hide(&app);
+                        return LRESULT(0);
+                    }
+                    if msg == WM_TIMER {
+                        return LRESULT(0);
+                    }
+                    if let Some(KeyPlan::Action { key, ctrl }) = action {
+                        emit_key(&app, key, ctrl, false);
+                        return LRESULT(0);
+                    }
+                }
+            }
+        }
+        unsafe { DefSubclassProc(window, msg, w, l) }
+    }
+
     fn uninstall_hooks_raw() {
         ACTIVE.store(false, Ordering::Release);
         let keyboard = KEYBOARD_HOOK.swap(0, Ordering::AcqRel);
@@ -436,7 +519,18 @@ mod imp {
                 let _ = UnhookWindowsHookEx(hhook(mouse));
             }
         }
-        *state() = None;
+        let previous = state().take();
+        if let Some(previous) = previous {
+            let window = hwnd(previous.panel);
+            // SAFETY: only release keys successfully registered for this panel.
+            unsafe {
+                for (id, _) in previous.registered {
+                    let _ = UnregisterHotKey(Some(window), id);
+                }
+                let _ = KillTimer(Some(window), SUBCLASS_ID);
+                let _ = RemoveWindowSubclass(window, Some(panel_proc), SUBCLASS_ID);
+            }
+        }
     }
 
     fn schedule_uninstall(app: &AppHandle) {
@@ -491,14 +585,22 @@ mod imp {
             return pass(hook, code, wparam, lparam);
         }
 
-        let (app, panel, hotkey) = {
+        let (app, panel, editor, hotkey) = {
             let guard = state();
             match guard.as_ref() {
-                Some(current) => (current.app.clone(), current.panel, current.hotkey),
+                Some(current) => (
+                    current.app.clone(),
+                    current.panel,
+                    current.editor,
+                    current.hotkey,
+                ),
                 None => return pass(hook, code, wparam, lparam),
             }
         };
 
+        if crate::paste::current_foreground() != editor {
+            return pass(hook, code, wparam, lparam);
+        }
         if key_up {
             let mut guard = state();
             if let Some(current) = guard.as_mut() {
@@ -537,20 +639,21 @@ mod imp {
                 LRESULT(1)
             }
             KeyPlan::Activate => {
-                let window = app.get_webview_window("panel");
-                let focusable = window
-                    .as_ref()
-                    .is_some_and(|window| window.set_focusable(true).is_ok());
+                schedule_uninstall(&app);
+                // Sync Tao's visibility flag now that activation is intentional.
+                let focusable = app.get_webview_window("panel").is_some_and(|window| {
+                    window
+                        .set_focusable(true)
+                        .and_then(|_| window.show())
+                        .is_ok()
+                });
                 if focusable && force_foreground(panel) {
                     if let Some(app_state) = app.try_state::<crate::state::AppState>() {
                         app_state.mark_panel_shown();
                     }
-                    schedule_uninstall(&app);
                     pass(hook, code, wparam, lparam)
                 } else {
-                    if let Some(window) = &window {
-                        let _ = window.set_focusable(false);
-                    }
+                    hide(&app);
                     LRESULT(1)
                 }
             }
@@ -602,14 +705,13 @@ mod imp {
         pass(hook, code, wparam, lparam)
     }
 
-    /// Install the low-level hooks for the currently visible panel. Must be
+    /// Install the low-level hooks for the passive panel. Must be
     /// called from the main thread (the low-level hook callbacks run on it).
-    pub fn arm(app: &AppHandle) -> Result<(), String> {
+    fn arm(app: &AppHandle, panel: isize, editor: isize) -> Result<(), String> {
         ACTIVE.store(false, Ordering::Release);
         uninstall_hooks_raw();
         GENERATION.fetch_add(1, Ordering::AcqRel);
 
-        let panel = panel_hwnd(app).ok_or_else(|| "面板窗口不可用".to_string())?;
         let hotkey_text = app
             .try_state::<crate::state::AppState>()
             .ok_or_else(|| "应用状态不可用".to_string())?
@@ -617,11 +719,14 @@ mod imp {
             .lock()
             .map(|settings| settings.hotkey.clone())
             .unwrap_or_default();
-        let hotkey = parse_hotkey(&hotkey_text).ok_or_else(|| "热键格式不支持".to_string())?;
+        // An unknown accelerator must never switch the editor to active show.
+        let hotkey = parse_hotkey(&hotkey_text).unwrap_or(HotkeyChord { vk: 0, mods: 0 });
 
         *state() = Some(HookState {
             app: app.clone(),
             panel,
+            editor,
+            registered: Vec::new(),
             hotkey,
             swallowed: [false; 256],
         });
@@ -658,36 +763,56 @@ mod imp {
             }
         };
         MOUSE_HOOK.store(mouse.0 as isize, Ordering::Release);
+        let window = hwnd(panel);
+        // SAFETY: the panel belongs to this thread. The timer bounds the
+        // lifetime of the shortcuts even if Windows stops delivering hooks.
+        unsafe {
+            if !SetWindowSubclass(window, Some(panel_proc), SUBCLASS_ID, 0).as_bool()
+                || SetTimer(Some(window), SUBCLASS_ID, 80, None) == 0
+            {
+                return Err("无法监控编辑器焦点".into());
+            }
+            for (index, &(vk, mods)) in PANEL_KEYS.iter().enumerate() {
+                let plan = plan_key(vk, mods, hotkey);
+                if !matches!(plan, KeyPlan::Action { .. }) {
+                    continue;
+                }
+                let id = FIRST_KEY_ID + index as i32;
+                if RegisterHotKey(Some(window), id, MOD_NOREPEAT | HOT_KEY_MODIFIERS(mods), vk)
+                    .is_ok()
+                    && let Some(current) = state().as_mut()
+                {
+                    current.registered.push((id, plan));
+                }
+            }
+        }
         ACTIVE.store(true, Ordering::Release);
         Ok(())
     }
 
     /// Stop intercepting input. Safe to call from any thread; hook removal is
     /// deferred to the main thread.
-    pub fn suspend(app: &AppHandle) {
+    fn suspend(app: &AppHandle) {
         ACTIVE.store(false, Ordering::Release);
         schedule_uninstall(app);
     }
 }
 
 #[cfg(windows)]
-pub use imp::{arm, prepare_no_activate, restore_focusable, suspend};
+pub use imp::{hide, show_passive};
 
 #[cfg(not(windows))]
-pub fn arm(_app: &tauri::AppHandle) -> Result<(), String> {
-    Err("focus-preserving panel mode is Windows-only".to_string())
+pub fn show_passive(_app: &tauri::AppHandle, _editor: isize) -> Result<(), String> {
+    Err("仅 Windows 支持非激活面板".into())
 }
 
 #[cfg(not(windows))]
-pub fn suspend(_app: &tauri::AppHandle) {}
-
-#[cfg(not(windows))]
-pub fn prepare_no_activate(_app: &tauri::AppHandle) -> bool {
-    false
+pub fn hide(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("panel") {
+        let _ = window.hide();
+    }
 }
-
-#[cfg(not(windows))]
-pub fn restore_focusable(_app: &tauri::AppHandle) {}
 
 #[cfg(test)]
 mod tests {
@@ -729,12 +854,30 @@ mod tests {
 
     #[test]
     fn focus_preserving_mode_is_limited_to_known_editors() {
-        assert!(should_preserve_focus(Some("code.exe"), "Ctrl+Shift+V"));
-        assert!(should_preserve_focus(Some("Code.exe"), "Ctrl+Shift+V"));
-        assert!(should_preserve_focus(Some("cursor.exe"), "Ctrl+Shift+V"));
-        assert!(!should_preserve_focus(Some("chrome.exe"), "Ctrl+Shift+V"));
-        assert!(!should_preserve_focus(None, "Ctrl+Shift+V"));
-        assert!(!should_preserve_focus(Some("code.exe"), "not a hotkey"));
+        assert!(should_preserve_focus(Some("code.exe")));
+        assert!(should_preserve_focus(Some("Code.exe")));
+        assert!(should_preserve_focus(Some("cursor.exe")));
+        assert!(!should_preserve_focus(Some("chrome.exe")));
+        assert!(!should_preserve_focus(None));
+    }
+
+    #[test]
+    fn passive_shortcuts_only_forward_safe_actions_and_respect_the_toggle() {
+        for &(vk, mods) in PANEL_KEYS {
+            assert!(matches!(
+                plan_key(vk, mods, chord("Ctrl+Shift+V")),
+                KeyPlan::Action {
+                    key: "ArrowUp" | "ArrowDown" | "Escape" | "Enter",
+                    ..
+                }
+            ));
+            assert_eq!(
+                plan_key(vk, mods, HotkeyChord { vk, mods }),
+                KeyPlan::Hotkey
+            );
+        }
+        assert!(PANEL_KEYS.contains(&(keys::ESCAPE, 0)));
+        assert!(PANEL_KEYS.contains(&(keys::RETURN, 0)));
     }
 
     #[test]

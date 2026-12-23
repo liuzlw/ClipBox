@@ -19,13 +19,7 @@ pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn hide_panel(app: &AppHandle) {
-    panel_focus::suspend(app);
-    if let Some(window) = app.get_webview_window("panel") {
-        let _ = window.hide();
-    }
-    // Restoring focusability while hidden (after the hide has been dispatched)
-    // keeps the next ordinary show focusable without activating the panel now.
-    panel_focus::restore_focusable(app);
+    panel_focus::hide(app);
 }
 
 /// Centers `size` within a monitor work area, clamping negative offsets (an
@@ -171,14 +165,10 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
         if !state.begin_panel_show() {
             return Ok(());
         }
-        state.set_prev_hwnd(paste::current_foreground());
-        let hotkey = state
-            .settings
-            .lock()
-            .map(|settings| settings.hotkey.clone())
-            .unwrap_or_default();
-        let app_name = clip::source::foreground().and_then(|source| source.app);
-        panel_focus::should_preserve_focus(app_name.as_deref(), &hotkey)
+        let target = paste::current_foreground();
+        state.set_prev_hwnd(target);
+        let app_name = clip::source::for_window(target).and_then(|source| source.app);
+        panel_focus::should_preserve_focus(app_name.as_deref())
     } else {
         false
     };
@@ -299,10 +289,19 @@ fn finalize_show_panel(
     }
     // VS Code closes its Quick Input when it loses activation, so show the
     // panel without taking focus there and let low-level hooks route keys.
-    let preserve_focus = preserve_focus && panel_focus::prepare_no_activate(app);
-    if let Err(error) = panel.show() {
+    let target_hwnd = app
+        .try_state::<AppState>()
+        .map(|state| state.prev_hwnd())
+        .unwrap_or(0);
+    if preserve_focus {
+        if let Err(error) = panel_focus::show_passive(app, target_hwnd) {
+            hide_panel(app);
+            logging::line(&format!("panel passive show failed: {error}"));
+            return Ok(());
+        }
+        logging::line("panel focus-preserving mode armed");
+    } else if let Err(error) = panel.show() {
         logging::line(&format!("panel show failed stage=show error={error}"));
-        panel_focus::restore_focusable(app);
         return Err(error);
     }
     // Moving a window between monitors with different DPI can make the runtime
@@ -311,19 +310,7 @@ fn finalize_show_panel(
     if let Err(error) = panel.set_position(position) {
         logging::line(&format!("panel reposition after show failed: {error}"));
     }
-    let mut focus_ok = true;
-    if preserve_focus {
-        if let Err(error) = panel_focus::arm(app) {
-            logging::line(&format!("panel focus-preserving mode failed: {error}"));
-            panel_focus::restore_focusable(app);
-            focus_ok = false;
-        } else {
-            logging::line("panel focus-preserving mode armed");
-        }
-    } else {
-        focus_ok = false;
-    }
-    if !focus_ok {
+    if !preserve_focus {
         if let Err(error) = panel.set_focus() {
             logging::line(&format!("panel show failed stage=focus error={error}"));
             return Err(error);
@@ -334,12 +321,14 @@ fn finalize_show_panel(
     if let Some(state) = app.try_state::<AppState>() {
         state.mark_panel_shown();
     }
-    let _ = app.emit_to("panel", "panel://shown", ());
+    let _ = app.emit_to(
+        "panel",
+        "panel://shown",
+        serde_json::json!({
+            "preserveFocus": preserve_focus
+        }),
+    );
 
-    let target_hwnd = app
-        .try_state::<AppState>()
-        .map(|state| state.prev_hwnd())
-        .unwrap_or(0);
     logging::line(&panel_line(&PanelLog {
         source: probe.source.label(),
         anchor,

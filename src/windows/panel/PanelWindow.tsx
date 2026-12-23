@@ -39,7 +39,13 @@ export function PanelWindow() {
   }, []);
 
   useEffect(() => {
-    inputRef.current?.focus();
+    // WebView2 can activate its parent if a hidden or passive panel requests focus.
+    const focusSearch = () => {
+      if (document.hasFocus()) inputRef.current?.focus();
+    };
+    window.addEventListener("focus", focusSearch);
+    focusSearch();
+    return () => window.removeEventListener("focus", focusSearch);
   }, []);
 
   useEffect(() => {
@@ -75,10 +81,10 @@ export function PanelWindow() {
   }, [visible, selectedId]);
 
   useEffect(() => {
-    const unlisten = listen("panel://shown", () => {
+    const unlisten = listen<{ preserveFocus: boolean }>("panel://shown", ({ payload }) => {
       setQuery("");
       setSelectedId(null);
-      window.setTimeout(() => inputRef.current?.focus(), 0);
+      if (!payload.preserveFocus && document.hasFocus()) inputRef.current?.focus();
     });
     return () => {
       void unlisten.then((off) => off());
@@ -291,7 +297,7 @@ export function PanelWindow() {
   const clearSearch = () => {
     setQuery("");
     setSelectedId(null);
-    inputRef.current?.focus();
+    if (document.hasFocus()) inputRef.current?.focus();
   };
   const canAct = !listBusy && !!selectedItem;
   const renderItem = (item: ItemPreview, favorite: boolean) => (

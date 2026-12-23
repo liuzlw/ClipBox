@@ -8,18 +8,21 @@ pub struct SourceInfo {
 
 #[cfg(windows)]
 pub fn foreground() -> Option<SourceInfo> {
-    use windows::Win32::Foundation::CloseHandle;
+    for_window(crate::paste::current_foreground())
+}
+
+#[cfg(windows)]
+pub fn for_window(target: isize) -> Option<SourceInfo> {
+    use windows::Win32::Foundation::{CloseHandle, HWND};
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, GetWindowThreadProcessId};
     use windows::core::PWSTR;
 
     unsafe {
-        let hwnd = GetForegroundWindow();
+        let hwnd = HWND(target as *mut _);
         if hwnd.0.is_null() {
             return None;
         }
@@ -61,5 +64,10 @@ pub fn foreground() -> Option<SourceInfo> {
 
 #[cfg(not(windows))]
 pub fn foreground() -> Option<SourceInfo> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn for_window(_target: isize) -> Option<SourceInfo> {
     None
 }
