@@ -13,6 +13,8 @@ pub struct FocusAnchor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorSource {
     Win32Caret,
+    UiaCaretRange,
+    UiaCharacter,
     UiaTextCaret,
     UiaFocus,
     None,
@@ -22,6 +24,8 @@ impl AnchorSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::Win32Caret => "win32_caret",
+            Self::UiaCaretRange => "uia_caret_range",
+            Self::UiaCharacter => "uia_character",
             Self::UiaTextCaret => "uia_text_caret",
             Self::UiaFocus => "uia_focus",
             Self::None => "none",
@@ -116,17 +120,20 @@ fn windows_caret_anchor() -> Option<FocusAnchor> {
     }
 }
 
-/// Picks the last valid rectangle from UIA text-selection geometry. A
-/// collapsed caret is reported as a 1-pixel-wide rect whose top/height describe
-/// the current line.
+/// Providers may report an insertion point with zero width and a valid line height.
 fn anchor_from_rects(rects: &[(f64, f64, f64, f64)]) -> Option<FocusAnchor> {
     rects.iter().rev().find_map(|&(left, top, width, height)| {
         if !left.is_finite()
             || !top.is_finite()
             || !width.is_finite()
             || !height.is_finite()
-            || width <= 0.0
+            || width < 0.0
             || height <= 0.0
+            || left < i32::MIN as f64
+            || left > i32::MAX as f64
+            || top < i32::MIN as f64
+            || top + height > i32::MAX as f64
+            || (top + height).round() <= top.round()
         {
             return None;
         }
@@ -190,8 +197,8 @@ fn uia_worker(receiver: std::sync::mpsc::Receiver<UiaRequest>) {
         // SAFETY: the automation object is only used from this worker thread.
         let anchor = automation.as_ref().and_then(|automation| unsafe {
             let element = automation.GetFocusedElement().ok()?;
-            if let Some(anchor) = text_caret_anchor(&element) {
-                return Some((anchor, AnchorSource::UiaTextCaret));
+            if let Some(result) = text_caret_anchor(&element) {
+                return Some(result);
             }
             let rect = element.CurrentBoundingRectangle().ok()?;
             if rect.right <= rect.left || rect.bottom <= rect.top {
@@ -212,28 +219,90 @@ fn uia_worker(receiver: std::sync::mpsc::Receiver<UiaRequest>) {
     }
 }
 
-/// Reads the focused element's text-selection geometry. Chromium/Electron
-/// editors expose a 1-pixel-wide caret rect here while the element is focused,
-/// which gives the real insertion point even though the Win32 caret API is
-/// unavailable. Returns None when the provider has no usable geometry.
-#[cfg(windows)]
-fn text_caret_anchor(element: &IUIAutomationElement) -> Option<FocusAnchor> {
-    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, UIA_TextPatternId};
+/// Prefer the leading edge of the following character. At the end of a
+/// document only the trailing edge of the previous character is available.
+fn character_edge(mut rect: FocusAnchor, previous: bool) -> Option<FocusAnchor> {
+    if previous {
+        rect.x = rect.x.checked_add(i32::try_from(rect.width).ok()?)?;
+    }
+    rect.width = 1;
+    Some(rect)
+}
 
-    // SAFETY: the element comes from this worker's IUIAutomation instance and
-    // every UIA object created here stays on the worker thread.
+#[cfg(windows)]
+use windows::Win32::UI::Accessibility::IUIAutomationTextRange;
+
+#[cfg(windows)]
+fn range_anchor(range: &IUIAutomationTextRange) -> Option<FocusAnchor> {
+    // SAFETY: UIA transfers ownership of the rectangle array to the caller.
     unsafe {
-        let pattern: IUIAutomationTextPattern =
-            element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-        let selection = pattern.GetSelection().ok()?;
-        let count = selection.Length().ok()?;
-        if count <= 0 {
+        let psa = range.GetBoundingRectangles().ok()?;
+        anchor_from_rects(&read_bounding_rects(psa))
+    }
+}
+
+#[cfg(windows)]
+fn adjacent_character(range: &IUIAutomationTextRange) -> Option<FocusAnchor> {
+    use windows::Win32::UI::Accessibility::{
+        TextPatternRangeEndpoint_End as END, TextPatternRangeEndpoint_Start as START,
+        TextUnit_Character,
+    };
+    // SAFETY: only change cloned UIA ranges, never the user's actual selection.
+    // No text is fetched. A nonempty selection with no bounds may be offscreen.
+    unsafe {
+        if range.CompareEndpoints(START, range, END).ok()? != 0 {
             return None;
         }
-        let range = selection.GetElement(count - 1).ok()?;
-        let psa = range.GetBoundingRectangles().ok()?;
-        let rects = read_bounding_rects(psa);
-        anchor_from_rects(&rects)
+        for (endpoint, delta) in [(END, 1), (START, -1)] {
+            let copy = range.Clone().ok()?;
+            if copy
+                .MoveEndpointByUnit(endpoint, TextUnit_Character, delta)
+                .ok()
+                == Some(delta)
+                && let Some(rect) = range_anchor(&copy)
+            {
+                return character_edge(rect, delta < 0);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+fn text_caret_anchor(element: &IUIAutomationElement) -> Option<(FocusAnchor, AnchorSource)> {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationTextPattern2, UIA_TextPattern2Id, UIA_TextPatternId,
+    };
+    use windows::core::BOOL;
+
+    // SAFETY: all COM interfaces are created and used on the same UIA worker.
+    unsafe {
+        let mut active = BOOL::default();
+        let caret = element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            .and_then(|pattern| pattern.GetCaretRange(&mut active))
+            .ok()
+            .filter(|_| active.as_bool());
+        if let Some(anchor) = caret.as_ref().and_then(range_anchor) {
+            return Some((anchor, AnchorSource::UiaCaretRange));
+        }
+        let selected = element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .and_then(|pattern| pattern.GetSelection())
+            .ok()
+            .and_then(|selection| {
+                let count = selection.Length().ok()?;
+                if count > 0 {
+                    selection.GetElement(count - 1).ok()
+                } else {
+                    None
+                }
+            });
+        if let Some(anchor) = selected.as_ref().and_then(range_anchor) {
+            return Some((anchor, AnchorSource::UiaTextCaret));
+        }
+        adjacent_character(caret.as_ref().or(selected.as_ref())?)
+            .map(|anchor| (anchor, AnchorSource::UiaCharacter))
     }
 }
 
@@ -312,6 +381,28 @@ mod tests {
                 height: 15,
             })
         );
+    }
+
+    #[test]
+    fn adjacent_character_uses_the_edge_next_to_the_insertion_point() {
+        let rect = anchor_from_rects(&[(-230.0, 84.0, 12.0, 20.0)]).unwrap();
+        let next = character_edge(rect, false).unwrap();
+        let previous = character_edge(rect, true).unwrap();
+        assert_eq!((next.x, next.width), (-230, 1));
+        assert_eq!(
+            (previous.x, previous.width, previous.bottom),
+            (-218, 1, 104)
+        );
+    }
+
+    #[test]
+    fn zero_width_caret_with_line_height_is_usable() {
+        let anchor = anchor_from_rects(&[(-230.0, 84.0, 0.0, 20.0)]).unwrap();
+        assert_eq!(
+            (anchor.x, anchor.top, anchor.bottom, anchor.width),
+            (-230, 84, 104, 1)
+        );
+        assert_eq!(anchor_from_rects(&[(0.0, 1.0, -1.0, 12.0)]), None);
     }
 
     #[test]

@@ -21,6 +21,7 @@ export function MainWindow() {
   useTheme(settings?.theme ?? "system");
 
   const [view, setView] = useState<"history" | "settings">("history");
+  const [lastPlacement, setLastPlacement] = useState<string | null>(null);
   const [category, setCategory] = useState<Category>("all");
   const [source, setSource] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -124,12 +125,16 @@ export function MainWindow() {
     reloadSources();
     const unItems = listen("items://changed", reloadSources).catch(() => null);
     const unNav = listen("nav://settings", openSettings).catch(() => null);
+    const unPlacement = listen<string>("panel://position", ({ payload }) =>
+      setLastPlacement(payload),
+    ).catch(() => null);
     const unStorage = listen<{ message: string }>("storage://error", (event) =>
       showToast(event.payload.message),
     ).catch(() => null);
     return () => {
       void unItems.then((off) => off?.());
       void unNav.then((off) => off?.());
+      void unPlacement.then((off) => off?.());
       void unStorage.then((off) => off?.());
     };
   }, [reloadSources, openSettings, showToast]);
@@ -254,7 +259,7 @@ export function MainWindow() {
     : [];
 
   if (view === "settings") {
-    return <SettingsPage onBack={() => setView("history")} onToast={showToast} />;
+    return <SettingsPage onBack={() => setView("history")} onToast={showToast} lastPlacement={lastPlacement} />;
   }
 
   return (

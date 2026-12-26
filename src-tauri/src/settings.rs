@@ -5,10 +5,21 @@ use std::path::Path;
 
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+V";
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PanelPosition {
+    Mouse,
+    Center,
+    #[default]
+    #[serde(other)]
+    Smart,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub hotkey: String,
+    pub panel_position: PanelPosition,
     pub auto_paste: bool,
     pub max_items: i64,
     pub max_days: i64,
@@ -22,6 +33,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             hotkey: DEFAULT_HOTKEY.into(),
+            panel_position: PanelPosition::Smart,
             auto_paste: true,
             max_items: 500,
             max_days: 30,
@@ -161,6 +173,21 @@ mod tests {
         assert_eq!(s.hotkey, "Ctrl+Shift+V");
         assert_eq!(s.max_items, 500);
         assert_eq!(s.max_days, 30);
+    }
+
+    #[test]
+    fn panel_position_defaults_and_round_trips_through_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s: Settings = serde_json::from_str(r#"{"autoPaste":false}"#).unwrap();
+        assert_eq!(serde_json::to_value(&s).unwrap()["panelPosition"], "smart");
+        for mode in ["mouse", "center", "smart"] {
+            s.apply_patch(serde_json::json!({"panelPosition": mode}))
+                .unwrap();
+            s.save(dir.path()).unwrap();
+            let saved = Settings::load(dir.path());
+            assert_eq!(serde_json::to_value(&saved).unwrap()["panelPosition"], mode);
+            assert!(!saved.auto_paste);
+        }
     }
 
     #[test]

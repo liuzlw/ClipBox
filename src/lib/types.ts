@@ -30,6 +30,7 @@ export interface ItemPage {
 
 export interface Settings {
   hotkey: string;
+  panelPosition: "smart" | "mouse" | "center";
   autoPaste: boolean;
   maxItems: number;
   maxDays: number;

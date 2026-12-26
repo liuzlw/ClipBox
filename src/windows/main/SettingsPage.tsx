@@ -12,9 +12,11 @@ import { Toast } from "../../components/Toast";
 export function SettingsPage({
   onBack,
   onToast,
+  lastPlacement,
 }: {
   onBack: () => void;
   onToast: (message: string) => void;
+  lastPlacement: string | null;
 }) {
   const [view, setView] = useState<SettingsView | null>(null);
   const [blacklistText, setBlacklistText] = useState("");
@@ -27,6 +29,8 @@ export function SettingsPage({
 
   const hotkeyId = useId();
   const hotkeyHintId = useId();
+  const positionId = useId();
+  const positionHintId = useId();
   const autoPasteId = useId();
   const autoPasteHintId = useId();
   const autostartId = useId();
@@ -107,6 +111,7 @@ export function SettingsPage({
     try {
       const payload: Partial<Settings> = {
         hotkey: view.hotkey,
+        panelPosition: view.panelPosition,
         autoPaste: view.autoPaste,
         maxItems: view.maxItems,
         maxDays: view.maxDays,
@@ -204,6 +209,31 @@ export function SettingsPage({
                     className="w-44 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-sm outline-none focus:border-[var(--accent)]"
                   />
                 </Row>
+                <Row
+                  label="面板弹出位置"
+                  hint="智能模式优先跟随文字光标，无法定位时在鼠标所在屏幕居中"
+                  htmlFor={positionId}
+                  describedBy={positionHintId}
+                >
+                  <select
+                    id={positionId}
+                    value={view.panelPosition}
+                    aria-describedby={positionHintId}
+                    onChange={(event) =>
+                      patch({ panelPosition: event.target.value as Settings["panelPosition"] })
+                    }
+                    className="w-44 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-1.5 text-sm"
+                  >
+                    <option value="smart">智能跟随光标</option>
+                    <option value="mouse">跟随鼠标</option>
+                    <option value="center">屏幕居中</option>
+                  </select>
+                </Row>
+                {lastPlacement && (
+                  <p className="rounded-lg bg-[var(--bg)] px-3 py-2 text-xs text-[var(--muted)]">
+                    上次定位 · {lastPlacement}
+                  </p>
+                )}
                 <Row
                   label="选中后自动粘贴"
                   hint="关闭后仅复制到剪贴板"

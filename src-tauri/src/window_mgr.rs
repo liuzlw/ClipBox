@@ -7,6 +7,7 @@ use crate::clip;
 use crate::logging;
 use crate::panel_focus;
 use crate::paste;
+use crate::settings::PanelPosition;
 use crate::state::AppState;
 
 pub fn show_main(app: &AppHandle) -> tauri::Result<()> {
@@ -34,9 +35,7 @@ pub fn center_in(
     PhysicalPosition::new(x, y)
 }
 
-/// Places the panel near an anchor, below its bottom edge with `gap`, flipping
-/// above its top edge when it would overflow the work area, and clamping
-/// horizontally/vertically.
+/// Position a panel on a single monitor, centering it if no side fits.
 pub fn place_near(
     anchor: caret::FocusAnchor,
     work_position: PhysicalPosition<i32>,
@@ -44,16 +43,53 @@ pub fn place_near(
     size: PhysicalSize<u32>,
     gap: i32,
 ) -> PhysicalPosition<i32> {
+    try_place_near(anchor, work_position, work_size, size, gap)
+        .unwrap_or_else(|| center_in(work_position, work_size, size))
+}
+
+/// Keep the insertion point visible. A missing result lets the caller
+/// distinguish a lack of free space from a missing or invalid anchor.
+fn try_place_near(
+    anchor: caret::FocusAnchor,
+    work_position: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+    size: PhysicalSize<u32>,
+    gap: i32,
+) -> Option<PhysicalPosition<i32>> {
+    if size.width > work_size.width || size.height > work_size.height {
+        return None;
+    }
     let min_x = work_position.x;
     let max_x = work_position.x + work_size.width as i32 - size.width as i32;
     let min_y = work_position.y;
     let max_y = work_position.y + work_size.height as i32 - size.height as i32;
 
-    let x = anchor.x.clamp(min_x, max_x.max(min_x));
-    let below = anchor.bottom + gap;
-    let above = anchor.top - size.height as i32 - gap;
-    let y = if below <= max_y { below } else { above };
-    PhysicalPosition::new(x, y.clamp(min_y, max_y.max(min_y)))
+    let x = anchor.x.clamp(min_x, max_x);
+    let below = anchor.bottom.saturating_add(gap);
+    let above = anchor
+        .top
+        .saturating_sub(size.height as i32)
+        .saturating_sub(gap);
+    if below <= max_y {
+        return Some(PhysicalPosition::new(x, below.max(min_y)));
+    }
+    if above >= min_y {
+        return Some(PhysicalPosition::new(x, above.min(max_y)));
+    }
+    let y = anchor
+        .top
+        .midpoint(anchor.bottom)
+        .saturating_sub(size.height as i32 / 2)
+        .clamp(min_y, max_y);
+    let right = i64::from(anchor.x) + i64::from(anchor.width) + i64::from(gap);
+    let left = i64::from(anchor.x) - i64::from(size.width) - i64::from(gap);
+    if right <= i64::from(max_x) {
+        Some(PhysicalPosition::new((right as i32).max(min_x), y))
+    } else if left >= i64::from(min_x) {
+        Some(PhysicalPosition::new((left as i32).min(max_x), y))
+    } else {
+        None
+    }
 }
 
 struct PanelLog<'a> {
@@ -73,6 +109,31 @@ struct PanelLog<'a> {
     reason: Option<&'a str>,
     position: PhysicalPosition<i32>,
     actual: Option<PhysicalPosition<i32>>,
+}
+
+/// Only geometry and positioning strategy are shown in Settings. Do not
+/// expose HWNDs, application names, titles or clipboard content.
+fn placement_summary(log: &PanelLog<'_>) -> String {
+    let method = match log.reason {
+        Some("anchor_too_large") => "控件范围过大，已居中",
+        Some("no_space") => "周围空间不足，已居中",
+        Some("no_anchor") => "未获取到光标或输入框，已居中",
+        _ if log.mode == "mouse" => "跟随鼠标",
+        _ if log.mode == "center" => "屏幕居中",
+        _ => match log.source {
+            "win32_caret" => "系统光标",
+            "uia_caret_range" => "文本光标",
+            "uia_character" => "相邻字符推算",
+            "uia_text_caret" => "文本选区",
+            _ => "焦点控件",
+        },
+    };
+    let dimensions = log
+        .anchor
+        .filter(|_| log.mode != "mouse")
+        .map(|a| format!(" · {} × {} 像素", a.width, a.height))
+        .unwrap_or_default();
+    format!("{method}{dimensions} · 缩放 {:.0}%", log.scale * 100.0)
 }
 
 fn panel_line(log: &PanelLog<'_>) -> String {
@@ -139,13 +200,55 @@ fn monitor_at(app: &AppHandle, cursor: PhysicalPosition<f64>) -> Option<tauri::M
         .or_else(|| app.primary_monitor().ok().flatten())
 }
 
-/// A focused element covering more than three quarters of the work area in
-/// both dimensions (for example a provider exposing the whole window) is not
-/// a usable caret anchor; the panel centers instead.
-fn anchor_is_usable(anchor: caret::FocusAnchor, work_size: PhysicalSize<u32>) -> bool {
+/// A UIA provider can report its top-level window or nearly its entire client
+/// area. Compare overlap in both axes, allowing for borders and a title bar.
+fn covers_window(
+    anchor: caret::FocusAnchor,
+    (left, top, right, bottom): (i32, i32, i32, i32),
+) -> bool {
+    let (left, top, right, bottom) = (
+        i64::from(left),
+        i64::from(top),
+        i64::from(right),
+        i64::from(bottom),
+    );
+    let x = i64::from(anchor.x);
+    let overlap_x = right.min(x + i64::from(anchor.width)) - left.max(x);
+    let overlap_y = bottom.min(i64::from(anchor.bottom)) - top.max(i64::from(anchor.top));
+    right > left
+        && bottom > top
+        && overlap_x * 100 >= (right - left) * 85
+        && overlap_y * 100 >= (bottom - top) * 85
+}
+
+fn anchor_is_usable(
+    anchor: caret::FocusAnchor,
+    work_size: PhysicalSize<u32>,
+    target: Option<(i32, i32, i32, i32)>,
+) -> bool {
     let work_width = work_size.width as u64;
     let work_height = work_size.height as u64;
-    !((anchor.width as u64 * 4 > work_width * 3) && (anchor.height as u64 * 4 > work_height * 3))
+    !target.is_some_and(|rect| covers_window(anchor, rect))
+        && !((anchor.width as u64 * 4 > work_width * 3)
+            && (anchor.height as u64 * 4 > work_height * 3))
+}
+
+fn position_anchor(
+    mode: PanelPosition,
+    anchor: Option<caret::FocusAnchor>,
+    cursor: PhysicalPosition<f64>,
+) -> Option<caret::FocusAnchor> {
+    match mode {
+        PanelPosition::Smart => anchor,
+        PanelPosition::Center => None,
+        PanelPosition::Mouse => Some(caret::FocusAnchor {
+            x: cursor.x.round() as i32,
+            top: cursor.y.round() as i32,
+            bottom: cursor.y.round() as i32,
+            width: 1,
+            height: 1,
+        }),
+    }
 }
 
 pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
@@ -159,7 +262,7 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
 
     // Capture the paste target now, on the main thread; the caret lookup may
     // block on UI Automation and must not run on the event loop.
-    let preserve_focus = if let Some(state) = app.try_state::<AppState>() {
+    let (preserve_focus, placement) = if let Some(state) = app.try_state::<AppState>() {
         // Do not overwrite the paste target while another show is still
         // resolving its anchor; the pending show owns prev_hwnd.
         if !state.begin_panel_show() {
@@ -168,17 +271,33 @@ pub fn show_panel(app: &AppHandle) -> tauri::Result<()> {
         let target = paste::current_foreground();
         state.set_prev_hwnd(target);
         let app_name = clip::source::for_window(target).and_then(|source| source.app);
-        panel_focus::should_preserve_focus(app_name.as_deref())
+        let placement = state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panel_position;
+        (
+            panel_focus::should_preserve_focus(app_name.as_deref()),
+            placement,
+        )
     } else {
-        false
+        (false, PanelPosition::Smart)
     };
 
     let worker_app = app.clone();
     std::thread::spawn(move || {
-        let probe = caret::focus_anchor();
+        // Manual modes must not wait for UI Automation or a stalled provider.
+        let probe = if placement == PanelPosition::Smart {
+            caret::focus_anchor()
+        } else {
+            caret::AnchorProbe {
+                anchor: None,
+                source: caret::AnchorSource::None,
+            }
+        };
         let main_app = worker_app.clone();
         let scheduled = worker_app.run_on_main_thread(move || {
-            let _ = finalize_show_panel(&main_app, probe, preserve_focus);
+            let _ = finalize_show_panel(&main_app, probe, preserve_focus, placement);
             if let Some(state) = main_app.try_state::<AppState>() {
                 state.end_panel_show();
             }
@@ -196,6 +315,7 @@ fn finalize_show_panel(
     app: &AppHandle,
     probe: caret::AnchorProbe,
     preserve_focus: bool,
+    placement: PanelPosition,
 ) -> tauri::Result<()> {
     let Some(panel) = app.get_webview_window("panel") else {
         logging::line("panel show failed reason=no_panel_window");
@@ -213,7 +333,12 @@ fn finalize_show_panel(
             return Err(error);
         }
     };
-    let anchor = probe.anchor;
+    let target_hwnd = app
+        .try_state::<AppState>()
+        .map(|state| state.prev_hwnd())
+        .unwrap_or(0);
+    let target_rect = target_window_rect(target_hwnd);
+    let anchor = position_anchor(placement, probe.anchor, cursor);
 
     // Normalize the panel size to the target monitor's DPI, falling back to the
     // configured logical size when the physical size is not yet meaningful.
@@ -249,39 +374,33 @@ fn finalize_show_panel(
     let anchor_point = anchor
         .map(|anchor| PhysicalPosition::new(anchor.x as f64, anchor.bottom as f64))
         .unwrap_or(cursor);
-    let anchor_monitor = monitor_at(app, anchor_point);
-    let usable_anchor = anchor.filter(|anchor| {
-        anchor_monitor
-            .as_ref()
-            .is_some_and(|monitor| anchor_is_usable(*anchor, monitor.work_area().size))
-    });
-    let monitor_point = if usable_anchor.is_some() {
-        anchor_point
-    } else {
-        cursor
-    };
-    let Some(monitor) = monitor_at(app, monitor_point) else {
+    let Some(mut monitor) = monitor_at(app, anchor_point) else {
         logging::line("panel show failed reason=no_monitor");
         return Ok(());
     };
+    let usable_anchor = anchor.filter(|a| {
+        placement == PanelPosition::Mouse
+            || anchor_is_usable(*a, monitor.work_area().size, target_rect)
+    });
+    if anchor.is_some() && usable_anchor.is_none() {
+        monitor = monitor_at(app, cursor).unwrap_or(monitor);
+    }
 
     let monitor_scale = monitor.scale_factor();
     let target = LogicalSize::new(logical_width, logical_height).to_physical::<u32>(monitor_scale);
 
     let work = monitor.work_area();
     let gap = (8.0 * monitor_scale).round() as i32;
-    let (mode, reason, position) = match usable_anchor {
-        Some(anchor) => (
-            "near",
-            None,
-            place_near(anchor, work.position, work.size, target, gap),
-        ),
-        None => (
-            "center",
-            anchor.map(|_| "anchor_too_large"),
-            center_in(work.position, work.size, target),
-        ),
+    let near = usable_anchor.and_then(|a| try_place_near(a, work.position, work.size, target, gap));
+    let (mode, reason) = match (placement, near) {
+        (PanelPosition::Center, _) => ("center", None),
+        (PanelPosition::Mouse, Some(_)) => ("mouse", None),
+        (_, Some(_)) => ("near", None),
+        (_, None) if usable_anchor.is_some() => ("center", Some("no_space")),
+        (_, None) if anchor.is_some() => ("center", Some("anchor_too_large")),
+        _ => ("center", Some("no_anchor")),
     };
+    let position = near.unwrap_or_else(|| center_in(work.position, work.size, target));
 
     if let Err(error) = panel.set_position(position) {
         logging::line(&format!("panel show failed stage=position error={error}"));
@@ -289,10 +408,6 @@ fn finalize_show_panel(
     }
     // VS Code closes its Quick Input when it loses activation, so show the
     // panel without taking focus there and let low-level hooks route keys.
-    let target_hwnd = app
-        .try_state::<AppState>()
-        .map(|state| state.prev_hwnd())
-        .unwrap_or(0);
     if preserve_focus {
         if let Err(error) = panel_focus::show_passive(app, target_hwnd) {
             hide_panel(app);
@@ -329,11 +444,11 @@ fn finalize_show_panel(
         }),
     );
 
-    logging::line(&panel_line(&PanelLog {
+    let log = PanelLog {
         source: probe.source.label(),
         anchor,
         target_hwnd,
-        target_rect: target_window_rect(target_hwnd),
+        target_rect,
         cursor,
         monitor: *monitor.position(),
         monitor_size: *monitor.size(),
@@ -346,7 +461,9 @@ fn finalize_show_panel(
         reason,
         position,
         actual,
-    }));
+    };
+    logging::line(&panel_line(&log));
+    let _ = app.emit_to("main", "panel://position", placement_summary(&log));
     Ok(())
 }
 
@@ -494,6 +611,10 @@ mod tests {
 
         assert!(line.contains("anchor=10,20,900,1900,880"));
         assert!(line.contains("mode=center reason=anchor_too_large"));
+        assert_eq!(
+            placement_summary(&log),
+            "控件范围过大，已居中 · 1900 × 880 像素 · 缩放 100%"
+        );
     }
 
     #[test]
@@ -544,6 +665,88 @@ mod tests {
             width: 1,
             height: (bottom - top) as u32,
         }
+    }
+
+    #[test]
+    fn window_sized_anchor_does_not_push_panel_to_top_of_4k_screen() {
+        let input = caret::FocusAnchor {
+            x: 1010,
+            top: 480,
+            bottom: 1695,
+            width: 1825,
+            height: 1215,
+        };
+        let work = PhysicalSize::new(3840, 2088);
+        let panel = PhysicalSize::new(682, 643);
+        let origin = PhysicalPosition::new(0, 0);
+        let target = Some((1010, 480, 2835, 1695));
+        let usable = Some(input).filter(|a| anchor_is_usable(*a, work, target));
+        assert!(usable.is_none());
+        let position = usable
+            .and_then(|a| try_place_near(a, origin, work, panel, 12))
+            .unwrap_or_else(|| center_in(origin, work, panel));
+        assert_eq!(position, PhysicalPosition::new(1579, 722));
+        let client = caret::FocusAnchor {
+            x: 1018,
+            top: 540,
+            bottom: 1687,
+            width: 1809,
+            height: 1147,
+        };
+        assert!(!anchor_is_usable(client, work, target));
+        let chat_box = caret::FocusAnchor {
+            top: 1450,
+            height: 237,
+            ..client
+        };
+        assert!(anchor_is_usable(chat_box, work, target));
+    }
+
+    #[test]
+    fn manual_modes_ignore_input_geometry() {
+        let caret = Some(anchor(600, 120, 144));
+        let mouse = PhysicalPosition::new(-190.0, 675.0);
+        assert_eq!(position_anchor(PanelPosition::Smart, caret, mouse), caret);
+        assert_eq!(position_anchor(PanelPosition::Center, caret, mouse), None);
+        let point = position_anchor(PanelPosition::Mouse, caret, mouse).unwrap();
+        assert_eq!((point.x, point.top, point.bottom), (-190, 675, 675));
+        assert_eq!(
+            place_near(
+                point,
+                PhysicalPosition::new(-1280, 0),
+                PhysicalSize::new(1280, 720),
+                PhysicalSize::new(440, 420),
+                8
+            ),
+            PhysicalPosition::new(-440, 247)
+        );
+    }
+
+    #[test]
+    fn uses_left_side_or_declines_placement_if_no_side_fits() {
+        let origin = PhysicalPosition::new(0, 0);
+        let work = PhysicalSize::new(800, 720);
+        let panel = PhysicalSize::new(440, 420);
+        assert_eq!(
+            place_near(anchor(710, 320, 344), origin, work, panel, 8),
+            PhysicalPosition::new(262, 122)
+        );
+        assert_eq!(
+            place_near(anchor(400, 320, 344), origin, work, panel, 8),
+            PhysicalPosition::new(180, 150)
+        );
+    }
+
+    #[test]
+    fn no_vertical_space_places_panel_beside_caret_on_secondary_screen() {
+        let position = place_near(
+            anchor(-720, 320, 344),
+            PhysicalPosition::new(-1280, 0),
+            PhysicalSize::new(1280, 720),
+            PhysicalSize::new(440, 420),
+            8,
+        );
+        assert_eq!(position, PhysicalPosition::new(-711, 122));
     }
 
     #[test]
@@ -628,7 +831,7 @@ mod tests {
             width: 2,
             height: 20,
         };
-        assert!(anchor_is_usable(caret, work));
+        assert!(anchor_is_usable(caret, work, None));
 
         let whole_window = caret::FocusAnchor {
             x: 0,
@@ -637,7 +840,7 @@ mod tests {
             width: 1920,
             height: 1040,
         };
-        assert!(!anchor_is_usable(whole_window, work));
+        assert!(!anchor_is_usable(whole_window, work, None));
     }
 
     #[test]
@@ -650,6 +853,6 @@ mod tests {
             width: 1920,
             height: 600,
         };
-        assert!(anchor_is_usable(wide_editor, work));
+        assert!(anchor_is_usable(wide_editor, work, None));
     }
 }
